@@ -11,7 +11,9 @@ pub mod tls_fetch;
 pub mod x509;
 
 use serde::Serialize;
-use store::{AppSettings, AppStore, CorruptBackupInfo, TargetsStore};
+#[cfg(feature = "tauri-app")]
+use store::AppStore;
+use store::{AppSettings, CorruptBackupInfo, TargetsStore};
 
 /// フロントエンド起動時に返す初期状態情報。
 #[derive(Debug, Clone, Serialize)]
@@ -28,6 +30,7 @@ pub struct BootstrapInfo {
 }
 
 /// 起動時の保存先パス解決・初期データ読み込み（破損時は自動退避リカバリ）を行うコマンド。
+#[cfg(feature = "tauri-app")]
 #[tauri::command]
 fn get_bootstrap_info() -> Result<BootstrapInfo, String> {
     let app_store = AppStore::resolve().map_err(|e| e.to_string())?;
@@ -50,6 +53,7 @@ fn get_bootstrap_info() -> Result<BootstrapInfo, String> {
     })
 }
 
+#[cfg(feature = "tauri-app")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
