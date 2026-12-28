@@ -185,8 +185,11 @@ pub struct ManualProxySettings {
     /// 任意のプロキシ認証ユーザー名。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    /// 任意のプロキシ認証パスワード。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 旧形式互換読み込み用の任意プロキシ認証パスワード。
+    ///
+    /// 保存先を Windows Credential Manager へ移行したため、シリアライズ時（`settings.json` 保存時）
+    /// には一切書き出さない。
+    #[serde(default, skip_serializing)]
     pub password: Option<String>,
 }
 
@@ -224,6 +227,121 @@ impl Default for AppSettings {
             ct_cache_retention_days: DEFAULT_CT_CACHE_RETENTION_DAYS,
         }
     }
+}
+
+/// フロントエンド公開用の手動プロキシ設定（パスワードを構造体レベルで除外）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicManualProxySettings {
+    /// プロキシホスト名または IP。
+    pub host: String,
+    /// プロキシポート番号。
+    pub port: u16,
+    /// 任意のプロキシ認証ユーザー名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+impl From<&ManualProxySettings> for PublicManualProxySettings {
+    fn from(value: &ManualProxySettings) -> Self {
+        Self {
+            host: value.host.clone(),
+            port: value.port,
+            username: value.username.clone(),
+        }
+    }
+}
+
+/// フロントエンド公開用のアプリ設定（プロキシパスワードを含めず、設定済みフラグのみ渡す）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicAppSettings {
+    /// スキーマバージョン。
+    pub schema_version: u32,
+    /// 手動プロキシ設定（パスワード除外済み）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_proxy: Option<PublicManualProxySettings>,
+    /// プロキシ認証パスワードが設定済みかどうか。
+    pub proxy_password_configured: bool,
+    /// CT キャッシュ保持日数（既定 7 日）。
+    pub ct_cache_retention_days: u32,
+}
+
+impl PublicAppSettings {
+    /// 内部の [`AppSettings`] からパスワードを除外した公開設定を生成する。
+    pub fn from_settings(settings: &AppSettings, proxy_password_configured: bool) -> Self {
+        Self {
+            schema_version: settings.schema_version,
+            manual_proxy: settings.manual_proxy.as_ref().map(Into::into),
+            proxy_password_configured,
+            ct_cache_retention_days: settings.ct_cache_retention_days,
+        }
+    }
+}
+
+/// 対象 1 件分の最終・前回チェック結果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetResultEntry {
+    /// 対象エントリ ID（`TargetEntry.id`）。
+    pub target_id: String,
+    /// 最新チェック結果スナップショット。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_snapshot: Option<CertSnapshot>,
+    /// 前回チェック結果スナップショット（1 世代保持）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_snapshot: Option<CertSnapshot>,
+}
+
+/// 最終チェック結果一覧のスナップショット。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckResultsSnapshot {
+    /// 最終一括チェック実行日時（RFC 3339 形式）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    /// 各対象のチェック結果一覧。
+    #[serde(default)]
+    pub results: Vec<TargetResultEntry>,
+}
+
+impl From<&TargetsStore> for CheckResultsSnapshot {
+    fn from(store: &TargetsStore) -> Self {
+        Self {
+            last_run_at: store.last_run_at.clone(),
+            results: store
+                .targets
+                .iter()
+                .map(|entry| TargetResultEntry {
+                    target_id: entry.id.clone(),
+                    latest_snapshot: entry.latest_snapshot.clone(),
+                    previous_snapshot: entry.previous_snapshot.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// 最終チェック結果の保存用 1 件更新入力。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetResultUpdate {
+    /// 対象エントリ ID（`TargetEntry.id`）。
+    pub target_id: String,
+    /// 新たに記録するチェック結果スナップショット。
+    pub snapshot: CertSnapshot,
+}
+
+/// 最終チェック結果の保存リクエスト。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveResultsRequest {
+    /// 最終一括チェック実行日時（RFC 3339 形式）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    /// 各対象の更新スナップショット一覧。
+    #[serde(default)]
+    pub updates: Vec<TargetResultUpdate>,
 }
 
 #[cfg(test)]
@@ -294,5 +412,38 @@ mod tests {
         let debug_str = format!("{proxy:?}");
         assert!(!debug_str.contains("super-secret"));
         assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn settings_serialization_never_writes_proxy_password_but_deserializes_legacy() {
+        // 旧形式 JSON（平文パスワードあり）は互換読み込みできること
+        let legacy_json = r#"{
+            "schemaVersion": 1,
+            "manualProxy": {
+                "host": "proxy.corp.local",
+                "port": 8080,
+                "username": "alice",
+                "password": "legacy-secret-value"
+            },
+            "ctCacheRetentionDays": 14
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(legacy_json).expect("deserialize legacy settings");
+        assert_eq!(
+            parsed.manual_proxy.as_ref().unwrap().password.as_deref(),
+            Some("legacy-secret-value")
+        );
+
+        // シリアライズ時は password フィールドおよび平文値が一切書き出されないこと
+        let serialized = serde_json::to_string(&parsed).expect("serialize settings");
+        assert!(!serialized.contains("legacy-secret-value"));
+        assert!(!serialized.contains("\"password\""));
+
+        // フロントエンド公開用構造体にもパスワードが含まれず、設定済みフラグのみ持つこと
+        let public = PublicAppSettings::from_settings(&parsed, true);
+        let public_json = serde_json::to_string(&public).expect("serialize public settings");
+        assert!(!public_json.contains("legacy-secret-value"));
+        assert!(!public_json.contains("\"password\""));
+        assert!(public_json.contains("\"proxyPasswordConfigured\":true"));
     }
 }

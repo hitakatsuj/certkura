@@ -10,8 +10,9 @@ pub mod paths;
 
 pub use atomic::{CorruptBackupInfo, LoadOutcome, StoreError};
 pub use models::{
-    AppSettings, CertSnapshot, CheckStatus, ManualProxySettings, TargetEntry, TargetKind,
-    TargetsStore,
+    AppSettings, CertSnapshot, CheckResultsSnapshot, CheckStatus, ManualProxySettings,
+    PublicAppSettings, PublicManualProxySettings, SaveResultsRequest, TargetEntry, TargetKind,
+    TargetResultEntry, TargetResultUpdate, TargetsStore,
 };
 pub use paths::AppPaths;
 
@@ -57,6 +58,33 @@ impl AppStore {
     /// アプリ設定をアトミックに保存する。
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
         atomic::write_json_atomic(&self.paths.settings_file(), settings)
+    }
+
+    /// 最終チェック結果（各対象のスナップショットと最終実行日時）を読み込む。
+    pub fn load_results(&self) -> Result<LoadOutcome<CheckResultsSnapshot>, StoreError> {
+        let outcome = self.load_targets()?;
+        Ok(LoadOutcome {
+            data: CheckResultsSnapshot::from(&outcome.data),
+            recovered_from_corrupt: outcome.recovered_from_corrupt,
+        })
+    }
+
+    /// 最終チェック結果を `targets.json` に反映し（前回スナップショット 1 世代保持）、アトミックに保存する。
+    pub fn save_results(
+        &self,
+        request: &SaveResultsRequest,
+    ) -> Result<CheckResultsSnapshot, StoreError> {
+        let mut store = self.load_targets()?.data;
+        if let Some(last_run_at) = &request.last_run_at {
+            store.last_run_at = Some(last_run_at.clone());
+        }
+        for update in &request.updates {
+            if let Some(entry) = store.targets.iter_mut().find(|t| t.id == update.target_id) {
+                entry.record_snapshot(update.snapshot.clone());
+            }
+        }
+        self.save_targets(&store)?;
+        Ok(CheckResultsSnapshot::from(&store))
     }
 }
 
@@ -203,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_round_trip_with_manual_proxy() {
+    fn settings_round_trip_with_manual_proxy_excludes_password_on_disk() {
         let dir = TempTestDir::new("settings-proxy");
         let store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
 
@@ -219,8 +247,87 @@ mod tests {
         };
 
         store.save_settings(&settings).expect("save settings");
+        let raw_json = fs::read_to_string(store.paths().settings_file()).expect("read raw settings");
+        assert!(!raw_json.contains("proxypass"));
+        assert!(!raw_json.contains("\"password\""));
+
         let loaded = store.load_settings().expect("load settings");
         assert!(loaded.recovered_from_corrupt.is_none());
-        assert_eq!(loaded.data, settings);
+        let expected = AppSettings {
+            schema_version: models::CURRENT_SCHEMA_VERSION,
+            manual_proxy: Some(ManualProxySettings {
+                host: "192.168.10.5".into(),
+                port: 3128,
+                username: Some("proxyuser".into()),
+                password: None,
+            }),
+            ct_cache_retention_days: 14,
+        };
+        assert_eq!(loaded.data, expected);
+    }
+
+    #[test]
+    fn save_and_load_results_updates_snapshots_and_preserves_previous_generation() {
+        let dir = TempTestDir::new("results-roundtrip");
+        let store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+
+        let mut targets = TargetsStore::default();
+        targets.targets.push(TargetEntry::new("t-1", "a.example.com"));
+        targets.targets.push(TargetEntry::new("t-2", "b.example.com"));
+        store.save_targets(&targets).expect("save targets");
+
+        let first = store
+            .save_results(&SaveResultsRequest {
+                last_run_at: Some("2026-12-28T01:00:00Z".into()),
+                updates: vec![TargetResultUpdate {
+                    target_id: "t-1".into(),
+                    snapshot: CertSnapshot {
+                        checked_at: "2026-12-28T01:00:00Z".into(),
+                        status: CheckStatus::Ok,
+                        days_remaining: Some(60),
+                        ..Default::default()
+                    },
+                }],
+            })
+            .expect("save first results");
+        assert_eq!(first.last_run_at.as_deref(), Some("2026-12-28T01:00:00Z"));
+        assert_eq!(first.results.len(), 2);
+        assert_eq!(
+            first.results[0].latest_snapshot.as_ref().unwrap().days_remaining,
+            Some(60)
+        );
+        assert!(first.results[0].previous_snapshot.is_none());
+        assert!(first.results[1].latest_snapshot.is_none());
+
+        let second = store
+            .save_results(&SaveResultsRequest {
+                last_run_at: Some("2026-12-28T02:00:00Z".into()),
+                updates: vec![TargetResultUpdate {
+                    target_id: "t-1".into(),
+                    snapshot: CertSnapshot {
+                        checked_at: "2026-12-28T02:00:00Z".into(),
+                        status: CheckStatus::Warning,
+                        days_remaining: Some(20),
+                        ..Default::default()
+                    },
+                }],
+            })
+            .expect("save second results");
+        assert_eq!(
+            second.results[0].latest_snapshot.as_ref().unwrap().days_remaining,
+            Some(20)
+        );
+        assert_eq!(
+            second.results[0]
+                .previous_snapshot
+                .as_ref()
+                .unwrap()
+                .days_remaining,
+            Some(60)
+        );
+
+        let loaded = store.load_results().expect("load results");
+        assert!(loaded.recovered_from_corrupt.is_none());
+        assert_eq!(loaded.data, second);
     }
 }
