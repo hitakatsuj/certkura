@@ -166,6 +166,16 @@ function App() {
         </div>
       )}
 
+      {/* プロキシパスワード移行未完了通知（失敗時のみ表示） */}
+      {bootstrap && bootstrap.proxyPasswordMigration.state === "pending" && (
+        <div className="recovery-banner" role="alert">
+          プロキシパスワードの Windows Credential Manager 移行が未完了です（次回起動時に再試行します）
+          {bootstrap.proxyPasswordMigration.errorMessage
+            ? `: ${bootstrap.proxyPasswordMigration.errorMessage}`
+            : ""}
+        </div>
+      )}
+
       {/* サマリバー */}
       <div className="summary-strip">
         <div className="summary-counts">
@@ -393,7 +403,9 @@ function App() {
           <span className="status-label">プロキシ:</span>
           <span>
             {bootstrap?.settings.manualProxy
-              ? `${bootstrap.settings.manualProxy.host}:${bootstrap.settings.manualProxy.port}`
+              ? `${bootstrap.settings.manualProxy.host}:${bootstrap.settings.manualProxy.port}${
+                  bootstrap.settings.proxyPasswordConfigured ? " (認証済)" : ""
+                }`
               : "未設定"}
           </span>
         </div>

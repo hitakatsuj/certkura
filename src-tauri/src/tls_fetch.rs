@@ -7,6 +7,7 @@
 //! - 手動プロキシ（`AppSettings.manual_proxy`）および環境変数（`HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`）による
 //!   HTTP CONNECT トンネル（Basic 認証対応、PAC / NTLM / SOCKS は対象外）
 
+use crate::credentials::{default_credential_store, ProxyCredentialStore};
 use crate::store::{AppSettings, ManualProxySettings};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -160,6 +161,18 @@ pub fn resolve_proxy(
     manual_proxy: Option<&ManualProxySettings>,
     env: &ProxyEnv,
 ) -> Result<Option<ResolvedProxy>, TlsFetchError> {
+    let store = default_credential_store();
+    resolve_proxy_with_credentials(target_host, target_port, manual_proxy, env, store.as_ref())
+}
+
+/// 資格情報ストア（Credential Manager 抽象化層）を明示指定してプロキシ設定を解決する内部関数。
+pub(crate) fn resolve_proxy_with_credentials(
+    target_host: &str,
+    target_port: u16,
+    manual_proxy: Option<&ManualProxySettings>,
+    env: &ProxyEnv,
+    credentials: &dyn ProxyCredentialStore,
+) -> Result<Option<ResolvedProxy>, TlsFetchError> {
     if let Some(manual) = manual_proxy {
         let host = manual.host.trim();
         if !host.is_empty() {
@@ -169,17 +182,27 @@ pub fn resolve_proxy(
                 ));
             }
             validate_no_crlf(host, "プロキシホスト")?;
-            if let Some(user) = &manual.username {
+            let username = manual.username.clone().filter(|s| !s.is_empty());
+            if let Some(user) = &username {
                 validate_no_crlf(user, "プロキシユーザー名")?;
             }
-            if let Some(pass) = &manual.password {
+            let password = match &manual.password {
+                Some(pass) => Some(pass.clone()),
+                None if username.is_some() => credentials.get_proxy_password().map_err(|err| {
+                    TlsFetchError::InvalidProxy(format!(
+                        "プロキシパスワードの取得に失敗しました: {err}"
+                    ))
+                })?,
+                None => None,
+            };
+            if let Some(pass) = &password {
                 validate_no_crlf(pass, "プロキシパスワード")?;
             }
             return Ok(Some(ResolvedProxy {
                 host: strip_ip_brackets(host).to_string(),
                 port: manual.port,
-                username: manual.username.clone().filter(|s| !s.is_empty()),
-                password: manual.password.clone(),
+                username,
+                password,
                 source: ProxySource::Manual,
             }));
         }
@@ -1414,6 +1437,135 @@ mod tests {
         assert!(matches!(err, TlsFetchError::ProxyAuthRequired { .. }));
         assert!(err.to_string().contains("NTLM"));
 
+        proxy_server.abort();
+    }
+
+    #[test]
+    fn resolve_proxy_with_credentials_reads_password_from_store_and_redacts_debug() {
+        let manual = ManualProxySettings {
+            host: "proxy.corp.local".to_string(),
+            port: 8080,
+            username: Some("alice".to_string()),
+            password: None,
+        };
+        let cred_store = crate::credentials::InMemoryCredentialStore::with_password("vault-pw-123");
+        let resolved = resolve_proxy_with_credentials(
+            "example.com",
+            443,
+            Some(&manual),
+            &ProxyEnv::default(),
+            &cred_store,
+        )
+        .unwrap()
+        .expect("resolved manual proxy");
+
+        assert_eq!(resolved.username.as_deref(), Some("alice"));
+        assert_eq!(resolved.password.as_deref(), Some("vault-pw-123"));
+        let debug_str = format!("{resolved:?}");
+        assert!(!debug_str.contains("vault-pw-123"));
+        assert!(debug_str.contains("[REDACTED]"));
+
+        // 資格情報ストア読み取りエラー時は InvalidProxy として返却されること
+        let failing = crate::credentials::InMemoryCredentialStore::failing_reads("access denied");
+        let err = resolve_proxy_with_credentials(
+            "example.com",
+            443,
+            Some(&manual),
+            &ProxyEnv::default(),
+            &failing,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TlsFetchError::InvalidProxy(_)));
+        assert!(err.to_string().contains("access denied"));
+    }
+
+    #[tokio::test]
+    async fn local_http_connect_proxy_tunnel_uses_password_from_credential_store() {
+        let params = CertificateParams::new(vec!["cred-proxy.local".to_string()]).unwrap();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = cert.der().to_vec();
+        let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+
+        let provider = ring_crypto_provider();
+        let server_cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert_der.clone())], key_der)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr = tls_listener.local_addr().unwrap();
+
+        let tls_server = tokio::spawn(async move {
+            if let Ok((stream, _)) = tls_listener.accept().await {
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let expected_auth = format!(
+            "proxy-authorization: basic {}",
+            BASE64_STANDARD.encode(b"alice:from-cred-manager")
+        );
+
+        let proxy_server = tokio::spawn(async move {
+            let (mut client, _) = proxy_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                client.read_exact(&mut b).await.unwrap();
+                req_buf.push(b[0]);
+                if req_buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            assert!(
+                req_text
+                    .to_ascii_lowercase()
+                    .contains(&expected_auth.to_ascii_lowercase()),
+                "expected credential-store basic auth header in:\n{req_text}"
+            );
+            let first_line = req_text.lines().next().unwrap();
+            let target_authority = first_line.split_whitespace().nth(1).unwrap();
+            let mut upstream = TcpStream::connect(target_authority).await.unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        });
+
+        let manual = ManualProxySettings {
+            host: "127.0.0.1".to_string(),
+            port: proxy_addr.port(),
+            username: Some("alice".to_string()),
+            password: None,
+        };
+        let cred_store =
+            crate::credentials::InMemoryCredentialStore::with_password("from-cred-manager");
+        let resolved = resolve_proxy_with_credentials(
+            "127.0.0.1",
+            tls_addr.port(),
+            Some(&manual),
+            &ProxyEnv::default(),
+            &cred_store,
+        )
+        .unwrap();
+
+        let req = TlsFetchRequest::new("127.0.0.1", tls_addr.port())
+            .with_sni("cred-proxy.local")
+            .with_proxy(resolved);
+        let res = TlsFetcher::new()
+            .fetch_unverified(&req)
+            .await
+            .expect("fetch via proxy authenticated by credential store");
+        assert_eq!(res.cert_chain_der, vec![cert_der]);
+
+        tls_server.abort();
         proxy_server.abort();
     }
 }
