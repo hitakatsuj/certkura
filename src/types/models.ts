@@ -6,7 +6,8 @@ export type CheckStatus =
   | "warning"
   | "critical"
   | "expired"
-  | "error";
+  | "error"
+  | "direct_unreachable";
 
 export interface CertSnapshot {
   checkedAt: string;
@@ -47,11 +48,20 @@ export interface ManualProxySettings {
   username?: string;
 }
 
+export interface CtConsentByKind {
+  internal: boolean;
+  cloudflare: boolean;
+}
+
 export interface AppSettings {
   schemaVersion: number;
   manualProxy?: ManualProxySettings;
   proxyPasswordConfigured: boolean;
   ctCacheRetentionDays: number;
+  timeoutSecs: number;
+  maxConcurrency: number;
+  ctMasterEnabled: boolean;
+  ctConsentByKind: CtConsentByKind;
 }
 
 export type MigrationState = "not_needed" | "migrated" | "pending";
@@ -71,6 +81,10 @@ export interface SaveSettingsRequest {
   manualProxy?: ManualProxySettings;
   ctCacheRetentionDays: number;
   proxyPassword?: ProxyPasswordUpdate;
+  timeoutSecs?: number;
+  maxConcurrency?: number;
+  ctMasterEnabled?: boolean;
+  ctConsentByKind?: CtConsentByKind;
 }
 
 export interface TargetResultEntry {
@@ -124,6 +138,94 @@ export interface ResultsLoadResponse {
   recoveredFromCorrupt?: CorruptBackupInfo;
 }
 
+export interface ValidateTargetRequest {
+  fqdn: string;
+  port: string;
+  editingId?: string;
+}
+
+export interface ValidateTargetResponse {
+  ok: boolean;
+  normalizedFqdn?: string;
+  normalizedPort?: number;
+  fqdnError?: string;
+  portError?: string;
+}
+
+export type BulkImportInput =
+  | { source: "text"; text: string }
+  | { source: "bytes"; bytes: number[] };
+
+export type BulkImportDuplicateKind = "in_input" | "existing";
+
+export interface BulkImportDuplicateLine {
+  lineNumber: number;
+  raw: string;
+  fqdn: string;
+  port: number;
+  kind: BulkImportDuplicateKind;
+}
+
+export interface BulkImportInvalidLine {
+  lineNumber: number;
+  raw: string;
+  reason: string;
+}
+
+export interface BulkImportResult {
+  imported: TargetEntry[];
+  skippedEmptyLines: number;
+  skippedCommentLines: number;
+  duplicateInInputCount: number;
+  duplicateExistingCount: number;
+  duplicates: BulkImportDuplicateLine[];
+  invalidLines: BulkImportInvalidLine[];
+}
+
+export interface BulkImportCommandResponse {
+  result: BulkImportResult;
+  targetsStore: TargetsStore;
+}
+
+export interface StartCheckRunRequest {
+  runId: string;
+  targetIds?: string[];
+}
+
+export interface CheckProgressEventPayload {
+  runId: string;
+  completed: number;
+  total: number;
+  targetId: string;
+  cancelled: boolean;
+  snapshot?: CertSnapshot;
+}
+
+export interface CheckRunResult {
+  runId: string;
+  cancelled: boolean;
+  startedAt: string;
+  finishedAt: string;
+  total: number;
+  completedCount: number;
+  updates: TargetResultUpdate[];
+}
+
+export const CHECK_PROGRESS_EVENT = "check:progress";
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  schemaVersion: 1,
+  proxyPasswordConfigured: false,
+  ctCacheRetentionDays: 7,
+  timeoutSecs: 10,
+  maxConcurrency: 10,
+  ctMasterEnabled: false,
+  ctConsentByKind: {
+    internal: false,
+    cloudflare: false,
+  },
+};
+
 export const TARGET_KIND_LABELS: Record<TargetKind, string> = {
   standard: "通常",
   cloudflare: "Cloudflare配下",
@@ -131,10 +233,11 @@ export const TARGET_KIND_LABELS: Record<TargetKind, string> = {
 };
 
 export const CHECK_STATUS_LABELS: Record<CheckStatus, string> = {
-  unchecked: "未チェック",
+  unchecked: "未確認",
   ok: "正常",
-  warning: "注意",
-  critical: "期限間近",
+  warning: "警告",
+  critical: "危険",
   expired: "期限切れ",
-  error: "エラー",
+  error: "取得失敗",
+  direct_unreachable: "直接取得不可（CTのみ）",
 };

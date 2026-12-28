@@ -9,6 +9,10 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_TLS_PORT: u16 = 443;
 /// 既定の CT キャッシュ保持日数。
 pub const DEFAULT_CT_CACHE_RETENTION_DAYS: u32 = 7;
+/// 既定の全体タイムアウト（秒）。
+pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
+/// 既定の同時実行並列数。
+pub const DEFAULT_MAX_CONCURRENCY: usize = 10;
 
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
@@ -20,6 +24,14 @@ fn default_tls_port() -> u16 {
 
 fn default_ct_cache_retention_days() -> u32 {
     DEFAULT_CT_CACHE_RETENTION_DAYS
+}
+
+fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
+}
+
+fn default_max_concurrency() -> usize {
+    DEFAULT_MAX_CONCURRENCY
 }
 
 /// 監視対象 FQDN の種別。
@@ -52,6 +64,8 @@ pub enum CheckStatus {
     Expired,
     /// 取得・検証エラー。
     Error,
+    /// 直接取得不可（内部種別のネットワーク不達等。CT のみ対象）。
+    DirectUnreachable,
 }
 
 /// 1 回分の証明書チェックスナップショット。
@@ -101,8 +115,9 @@ pub struct CertSnapshot {
 /// FQDN 監視対象 1 件分のエントリ。
 ///
 /// 最新スナップショットに加え、前回スナップショットを 1 世代保持する。
+/// 種別が通常（[`TargetKind::Standard`]）の場合、読み込み時・保存時ともに `ct_opt_in` は常に `false` へ正規化される。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "RawTargetEntry")]
 pub struct TargetEntry {
     /// エントリ識別子。
     pub id: String,
@@ -114,7 +129,7 @@ pub struct TargetEntry {
     /// 種別（通常 / Cloudflare 配下 / 内部。既定は通常）。
     #[serde(default)]
     pub kind: TargetKind,
-    /// CT 照合オプトイン（既定 false）。
+    /// CT 照合オプトイン（既定 false。通常種別では常に false）。
     #[serde(default)]
     pub ct_opt_in: bool,
     /// 自由記述メモ。
@@ -126,6 +141,42 @@ pub struct TargetEntry {
     /// 前回チェック結果スナップショット（1 世代保持）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_snapshot: Option<CertSnapshot>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTargetEntry {
+    id: String,
+    fqdn: String,
+    #[serde(default = "default_tls_port")]
+    port: u16,
+    #[serde(default)]
+    kind: TargetKind,
+    #[serde(default)]
+    ct_opt_in: bool,
+    #[serde(default)]
+    memo: String,
+    #[serde(default)]
+    latest_snapshot: Option<CertSnapshot>,
+    #[serde(default)]
+    previous_snapshot: Option<CertSnapshot>,
+}
+
+impl From<RawTargetEntry> for TargetEntry {
+    fn from(raw: RawTargetEntry) -> Self {
+        let mut entry = Self {
+            id: raw.id,
+            fqdn: raw.fqdn,
+            port: raw.port,
+            kind: raw.kind,
+            ct_opt_in: raw.ct_opt_in,
+            memo: raw.memo,
+            latest_snapshot: raw.latest_snapshot,
+            previous_snapshot: raw.previous_snapshot,
+        };
+        entry.normalize_ct_opt_in();
+        entry
+    }
 }
 
 impl TargetEntry {
@@ -140,6 +191,19 @@ impl TargetEntry {
             memo: String::new(),
             latest_snapshot: None,
             previous_snapshot: None,
+        }
+    }
+
+    /// 対象の種別を変更する。通常種別へ変更した場合は CT オプトインを自動で OFF にする。
+    pub fn set_kind(&mut self, kind: TargetKind) {
+        self.kind = kind;
+        self.normalize_ct_opt_in();
+    }
+
+    /// 種別に応じて CT オプトインフラグを正規化する（通常種別では常に `false`）。
+    pub fn normalize_ct_opt_in(&mut self) {
+        if self.kind == TargetKind::Standard {
+            self.ct_opt_in = false;
         }
     }
 
@@ -162,6 +226,15 @@ pub struct TargetsStore {
     /// 最終一括チェック実行日時（RFC 3339 形式）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_at: Option<String>,
+}
+
+impl TargetsStore {
+    /// 全エントリの整合性正規化（通常種別の CT オプトイン強制 OFF）を適用する。
+    pub fn normalize(&mut self) {
+        for entry in &mut self.targets {
+            entry.normalize_ct_opt_in();
+        }
+    }
 }
 
 impl Default for TargetsStore {
@@ -204,6 +277,18 @@ impl fmt::Debug for ManualProxySettings {
     }
 }
 
+/// 種別単位の CT 照合初回同意記録。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CtConsentByKind {
+    /// 内部種別の CT 照合に関する初回同意済みフラグ。
+    #[serde(default)]
+    pub internal: bool,
+    /// Cloudflare 配下種別の CT 照合同意フラグ。
+    #[serde(default)]
+    pub cloudflare: bool,
+}
+
 /// `settings.json` のルートデータ構造。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,6 +302,18 @@ pub struct AppSettings {
     /// CT キャッシュ保持日数（既定 7 日）。
     #[serde(default = "default_ct_cache_retention_days")]
     pub ct_cache_retention_days: u32,
+    /// 1 ターゲットあたり全体タイムアウト（秒、既定 10 秒）。
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    /// 一括チェック時の同時実行並列数（既定 10）。
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
+    /// CT 照合の全体マスタースイッチ（既定 OFF。後続フェーズで有効化）。
+    #[serde(default)]
+    pub ct_master_enabled: bool,
+    /// 種別単位の CT 初回同意記録。
+    #[serde(default)]
+    pub ct_consent_by_kind: CtConsentByKind,
 }
 
 impl Default for AppSettings {
@@ -225,6 +322,10 @@ impl Default for AppSettings {
             schema_version: CURRENT_SCHEMA_VERSION,
             manual_proxy: None,
             ct_cache_retention_days: DEFAULT_CT_CACHE_RETENTION_DAYS,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            ct_master_enabled: false,
+            ct_consent_by_kind: CtConsentByKind::default(),
         }
     }
 }
@@ -265,6 +366,14 @@ pub struct PublicAppSettings {
     pub proxy_password_configured: bool,
     /// CT キャッシュ保持日数（既定 7 日）。
     pub ct_cache_retention_days: u32,
+    /// 1 ターゲットあたり全体タイムアウト（秒）。
+    pub timeout_secs: u64,
+    /// 一括チェック時の同時実行並列数。
+    pub max_concurrency: usize,
+    /// CT 照合の全体マスタースイッチ。
+    pub ct_master_enabled: bool,
+    /// 種別単位の CT 初回同意記録。
+    pub ct_consent_by_kind: CtConsentByKind,
 }
 
 impl PublicAppSettings {
@@ -275,6 +384,10 @@ impl PublicAppSettings {
             manual_proxy: settings.manual_proxy.as_ref().map(Into::into),
             proxy_password_configured,
             ct_cache_retention_days: settings.ct_cache_retention_days,
+            timeout_secs: settings.timeout_secs,
+            max_concurrency: settings.max_concurrency,
+            ct_master_enabled: settings.ct_master_enabled,
+            ct_consent_by_kind: settings.ct_consent_by_kind.clone(),
         }
     }
 }
@@ -445,5 +558,39 @@ mod tests {
         assert!(!public_json.contains("legacy-secret-value"));
         assert!(!public_json.contains("\"password\""));
         assert!(public_json.contains("\"proxyPasswordConfigured\":true"));
+    }
+
+    #[test]
+    fn changing_kind_to_standard_disables_ct_opt_in_while_others_preserve_it() {
+        let mut entry = TargetEntry::new("t-1", "cdn.example.com");
+        entry.set_kind(TargetKind::Cloudflare);
+        entry.ct_opt_in = true;
+
+        // Cloudflare -> Internal では CT フラグが保持される
+        entry.set_kind(TargetKind::Internal);
+        assert_eq!(entry.kind, TargetKind::Internal);
+        assert!(entry.ct_opt_in);
+
+        // Internal -> Standard では CT フラグが自動で OFF になる
+        entry.set_kind(TargetKind::Standard);
+        assert_eq!(entry.kind, TargetKind::Standard);
+        assert!(!entry.ct_opt_in);
+
+        // JSON 読み込み時にも通常種別の ctOptIn: true は false へ正規化される
+        let raw_standard = r#"{"id":"t-2","fqdn":"std.example.com","kind":"standard","ctOptIn":true}"#;
+        let parsed_std: TargetEntry = serde_json::from_str(raw_standard).unwrap();
+        assert_eq!(parsed_std.kind, TargetKind::Standard);
+        assert!(!parsed_std.ct_opt_in);
+
+        // 通常以外（cloudflare / internal）の ctOptIn: true は読み込み時も保持される
+        let raw_cf = r#"{"id":"t-3","fqdn":"cf.example.com","kind":"cloudflare","ctOptIn":true}"#;
+        let parsed_cf: TargetEntry = serde_json::from_str(raw_cf).unwrap();
+        assert_eq!(parsed_cf.kind, TargetKind::Cloudflare);
+        assert!(parsed_cf.ct_opt_in);
+
+        let raw_int = r#"{"id":"t-4","fqdn":"int.corp.local","kind":"internal","ctOptIn":true}"#;
+        let parsed_int: TargetEntry = serde_json::from_str(raw_int).unwrap();
+        assert_eq!(parsed_int.kind, TargetKind::Internal);
+        assert!(parsed_int.ct_opt_in);
     }
 }

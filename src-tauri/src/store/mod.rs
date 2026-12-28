@@ -10,9 +10,9 @@ pub mod paths;
 
 pub use atomic::{CorruptBackupInfo, LoadOutcome, StoreError};
 pub use models::{
-    AppSettings, CertSnapshot, CheckResultsSnapshot, CheckStatus, ManualProxySettings,
-    PublicAppSettings, PublicManualProxySettings, SaveResultsRequest, TargetEntry, TargetKind,
-    TargetResultEntry, TargetResultUpdate, TargetsStore,
+    AppSettings, CertSnapshot, CheckResultsSnapshot, CheckStatus, CtConsentByKind,
+    ManualProxySettings, PublicAppSettings, PublicManualProxySettings, SaveResultsRequest,
+    TargetEntry, TargetKind, TargetResultEntry, TargetResultUpdate, TargetsStore,
 };
 pub use paths::AppPaths;
 
@@ -40,14 +40,19 @@ impl AppStore {
         &self.paths
     }
 
-    /// FQDN 一覧を読み込む（破損時は退避して初期状態を返す）。
+    /// FQDN 一覧を読み込む（破損時は退避して初期状態を返す。通常種別の CT フラグも正規化）。
     pub fn load_targets(&self) -> Result<LoadOutcome<TargetsStore>, StoreError> {
-        atomic::load_json_or_recover(&self.paths.targets_file())
+        let mut outcome: LoadOutcome<TargetsStore> =
+            atomic::load_json_or_recover(&self.paths.targets_file())?;
+        outcome.data.normalize();
+        Ok(outcome)
     }
 
-    /// FQDN 一覧をアトミックに保存する。
+    /// FQDN 一覧を正規化（通常種別の CT オプトイン強制 OFF）のうえアトミックに保存する。
     pub fn save_targets(&self, data: &TargetsStore) -> Result<(), StoreError> {
-        atomic::write_json_atomic(&self.paths.targets_file(), data)
+        let mut normalized = data.clone();
+        normalized.normalize();
+        atomic::write_json_atomic(&self.paths.targets_file(), &normalized)
     }
 
     /// アプリ設定を読み込む（破損時は退避して初期状態を返す）。
@@ -244,6 +249,7 @@ mod tests {
                 password: Some("proxypass".into()),
             }),
             ct_cache_retention_days: 14,
+            ..AppSettings::default()
         };
 
         store.save_settings(&settings).expect("save settings");
@@ -262,6 +268,7 @@ mod tests {
                 password: None,
             }),
             ct_cache_retention_days: 14,
+            ..AppSettings::default()
         };
         assert_eq!(loaded.data, expected);
     }
@@ -329,5 +336,58 @@ mod tests {
         let loaded = store.load_results().expect("load results");
         assert!(loaded.recovered_from_corrupt.is_none());
         assert_eq!(loaded.data, second);
+    }
+
+    #[test]
+    fn save_and_load_targets_disables_ct_opt_in_for_standard_and_keeps_others() {
+        let dir = TempTestDir::new("ct-normalize");
+        let store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+
+        // 保存時: 通常種別に ct_opt_in = true が残っていても OFF に正規化して書き出されること
+        let mut targets = TargetsStore::default();
+
+        let mut std_entry = TargetEntry::new("t-std", "std.example.com");
+        std_entry.kind = TargetKind::Standard;
+        std_entry.ct_opt_in = true;
+        targets.targets.push(std_entry);
+
+        let mut cf_entry = TargetEntry::new("t-cf", "cf.example.com");
+        cf_entry.kind = TargetKind::Cloudflare;
+        cf_entry.ct_opt_in = true;
+        targets.targets.push(cf_entry);
+
+        let mut int_entry = TargetEntry::new("t-int", "int.corp.local");
+        int_entry.kind = TargetKind::Internal;
+        int_entry.ct_opt_in = true;
+        targets.targets.push(int_entry);
+
+        store.save_targets(&targets).expect("save targets");
+
+        // ディスク上の生 JSON でも通常種別の ctOptIn が false になっていること
+        let raw_saved = fs::read_to_string(store.paths().targets_file()).unwrap();
+        let raw_val: serde_json::Value = serde_json::from_str(&raw_saved).unwrap();
+        let arr = raw_val["targets"].as_array().unwrap();
+        assert_eq!(arr[0]["kind"], "standard");
+        assert_eq!(arr[0]["ctOptIn"], false);
+        assert_eq!(arr[1]["kind"], "cloudflare");
+        assert_eq!(arr[1]["ctOptIn"], true);
+        assert_eq!(arr[2]["kind"], "internal");
+        assert_eq!(arr[2]["ctOptIn"], true);
+
+        // 読み込み時: 旧データで standard + ctOptIn: true が書かれていても false へ正規化されること
+        let legacy_json = r#"{
+  "schemaVersion": 1,
+  "targets": [
+    { "id": "t-1", "fqdn": "legacy-std.example.com", "port": 443, "kind": "standard", "ctOptIn": true },
+    { "id": "t-2", "fqdn": "legacy-cf.example.com", "port": 443, "kind": "cloudflare", "ctOptIn": true },
+    { "id": "t-3", "fqdn": "legacy-int.corp.local", "port": 443, "kind": "internal", "ctOptIn": true }
+  ]
+}"#;
+        fs::write(store.paths().targets_file(), legacy_json).unwrap();
+
+        let loaded = store.load_targets().expect("load legacy targets");
+        assert!(!loaded.data.targets[0].ct_opt_in);
+        assert!(loaded.data.targets[1].ct_opt_in);
+        assert!(loaded.data.targets[2].ct_opt_in);
     }
 }
