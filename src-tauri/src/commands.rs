@@ -9,7 +9,7 @@ use crate::credentials::{
     ProxyPasswordMigrationStatus,
 };
 use crate::ct::{
-    check_ct_eligibility, extract_ct_result, is_cache_entry_valid, is_ct_eligible, normalize_fqdn,
+    check_ct_eligibility, extract_ct_result, is_ct_eligible, normalize_fqdn,
     parse_crt_sh_timestamp, CtCacheMetadata, CtCacheRepository, CtClient, CtDeniedReason,
     CtEligibility, CtLookupParams, CtLookupResult, CtStatus, DirectCertIdentity,
 };
@@ -306,7 +306,7 @@ pub struct RefreshTargetCtResponse {
     pub denied_message: Option<String>,
     /// CT 照合の主結果（ガード不成立時は `not_checked`、再照合失敗時は `failed`）。
     pub ct_result: CtLookupResult,
-    /// 保持期間超過キャッシュしかない状態で再照合が失敗した場合の旧キャッシュ情報。
+    /// 既存キャッシュがある状態で再照合が失敗した場合の旧キャッシュ情報（有効・期限切れを問わない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_cache_fallback: Option<CtStaleCacheFallback>,
     /// 永続化反映後の最新スナップショット（ガード不成立時は `None`）。
@@ -385,23 +385,19 @@ fn apply_ct_result_to_snapshot(
     snapshot.ct_stale_cache_fallback = stale_cache_fallback;
 }
 
-/// 保持期間を超過した旧キャッシュが存在する場合、現時点の条件で再抽出したフォールバック情報を組み立てる。
+/// 既存キャッシュが存在する場合（有効・期限切れを問わない）、現時点の条件で再抽出したフォールバック情報を組み立てる。
 ///
-/// キャッシュが存在しない場合、取得時刻が不正な場合、またはまだ有効期間内の場合は `None` を返す。
+/// キャッシュが存在しない場合、または取得時刻が不正な場合は `None` を返す。
 fn build_stale_cache_fallback(
     cache: &CtCacheRepository,
     target_fqdn: &str,
     direct_cert: Option<&DirectCertIdentity>,
     now: OffsetDateTime,
-    retention_days: u32,
 ) -> Option<CtStaleCacheFallback> {
     let outcome = cache.load().ok()?;
     let key = normalize_fqdn(target_fqdn);
     let entry = outcome.data.entries.get(&key)?;
     parse_crt_sh_timestamp(&entry.fetched_at).ok()?;
-    if is_cache_entry_valid(entry, now, retention_days) {
-        return None;
-    }
     let cache_meta = CtCacheMetadata {
         fetched_at: entry.fetched_at.clone(),
         from_cache: true,
@@ -975,7 +971,6 @@ where
                         &item.target.fqdn,
                         item.direct_cert.as_ref(),
                         now,
-                        ct_settings.ct_cache_retention_days,
                     )
                 } else {
                     None
@@ -1138,7 +1133,7 @@ pub async fn refresh_target_ct_with(
 ///
 /// - 二重ガード不成立時は一切通信・キャッシュ操作せず `eligible: false` と理由を返す
 /// - キャッシュ有効期間内でも `force_refresh: true` で再照会する（取得・パース成功時のみ上書き、失敗時は既存キャッシュを保持）
-/// - 保持期間超過キャッシュしかない状態で再照合が失敗した場合、`ct_result.status == CtStatus::Failed` を主結果としつつ
+/// - 既存キャッシュがある状態（有効・期限切れを問わない）で再照合が失敗した場合、`ct_result.status == CtStatus::Failed` を主結果としつつ
 ///   `stale_cache_fallback` に旧キャッシュの取得時刻と再抽出候補を併せて返す
 /// - 照合結果は対象エントリの `latest_snapshot` に反映して永続化する（TLS 結果や `previous_snapshot` は維持）
 pub async fn refresh_target_ct_with_ct(
@@ -1199,7 +1194,6 @@ pub async fn refresh_target_ct_with_ct(
             &target.fqdn,
             direct_cert.as_ref(),
             now,
-            settings.ct_cache_retention_days,
         )
     } else {
         None
@@ -2846,7 +2840,7 @@ mod tests {
         ]);
         let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), Some(now));
 
-        // 1. 有効キャッシュがある状態で強制再照合が失敗 -> 既存キャッシュは無傷のまま保持される
+        // 1. 有効キャッシュがある状態で強制再照合が失敗 -> 失敗を主結果としつつ旧キャッシュフォールバックを併記し、既存キャッシュファイルは無傷のまま保持される
         let fail_resp = refresh_target_ct_with_ct(
             &app_store,
             &ct_ctx,
@@ -2859,7 +2853,21 @@ mod tests {
         assert_eq!(transport.calls(), 1);
         assert!(fail_resp.eligible);
         assert_eq!(fail_resp.ct_result.status, CtStatus::Failed);
-        assert!(fail_resp.stale_cache_fallback.is_none());
+        let fallback = fail_resp
+            .stale_cache_fallback
+            .as_ref()
+            .expect("valid existing cache must be returned as fallback on refresh failure");
+        assert_eq!(fallback.fetched_at, initial_fetched_str);
+        assert_eq!(fallback.result.status, CtStatus::Ok);
+        assert_eq!(fallback.result.candidates.len(), 1);
+        assert_eq!(fallback.result.candidates[0].serial_number, "AA01");
+        assert_eq!(
+            fallback.result.cache_meta.as_ref().unwrap(),
+            &CtCacheMetadata {
+                fetched_at: initial_fetched_str.clone(),
+                from_cache: true,
+            }
+        );
 
         let preserved = cache
             .get_valid_entry("refresh.example.com", now, 7)
@@ -2869,20 +2877,12 @@ mod tests {
         assert_eq!(preserved.candidates.len(), 1);
         assert_eq!(preserved.candidates[0].serial_number, "AA01");
 
-        // TLS スナップショット本体と previous_snapshot も壊れていない
+        // TLS スナップショット本体と previous_snapshot も壊れておらず、フォールバックも永続化されている
         let after_fail = app_store.load_targets().unwrap().data;
-        assert_eq!(
-            after_fail.targets[0].latest_snapshot.as_ref().unwrap().status,
-            CheckStatus::Ok
-        );
-        assert_eq!(
-            after_fail.targets[0]
-                .latest_snapshot
-                .as_ref()
-                .unwrap()
-                .days_remaining,
-            Some(50)
-        );
+        let fail_snap = after_fail.targets[0].latest_snapshot.as_ref().unwrap();
+        assert_eq!(fail_snap.status, CheckStatus::Ok);
+        assert_eq!(fail_snap.days_remaining, Some(50));
+        assert_eq!(fail_snap.ct_stale_cache_fallback.as_ref(), Some(fallback));
         assert_eq!(
             after_fail.targets[0]
                 .previous_snapshot
@@ -2917,13 +2917,11 @@ mod tests {
         assert_eq!(updated_cache.fetched_at, format_rfc3339_utc(now).unwrap());
         assert_eq!(updated_cache.candidates[0].serial_number, "BB02");
 
-        // targets.json の latest_snapshot にも反映されている
+        // targets.json の latest_snapshot にも反映され、旧キャッシュフォールバックはクリアされている
         let after_ok = app_store.load_targets().unwrap().data;
+        let ok_snap = after_ok.targets[0].latest_snapshot.as_ref().unwrap();
         assert_eq!(
-            after_ok.targets[0]
-                .latest_snapshot
-                .as_ref()
-                .unwrap()
+            ok_snap
                 .ct_result
                 .as_ref()
                 .unwrap()
@@ -2931,6 +2929,204 @@ mod tests {
                 .serial_number,
             "BB02"
         );
+        assert!(ok_snap.ct_stale_cache_fallback.is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_target_ct_returns_stale_cache_fallback_when_valid_cache_and_refresh_fails() {
+        let dir = TempTestDir::new("ct-refresh-valid-fallback");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+
+        let now = OffsetDateTime::now_utc();
+        let valid_fetched = now - TimeDuration::hours(2); // 保持期間 7 日以内の有効キャッシュ
+        let valid_fetched_str = format_rfc3339_utc(valid_fetched).unwrap();
+
+        let mut store = TargetsStore::default();
+        let mut entry = TargetEntry::new("t-cf", "valid-cache.example.com");
+        entry.kind = TargetKind::Cloudflare;
+        entry.ct_opt_in = true;
+        entry.record_snapshot(CertSnapshot {
+            checked_at: format_rfc3339_utc(now - TimeDuration::hours(1)).unwrap(),
+            status: CheckStatus::Ok,
+            subject: Some("CN=valid-cache.example.com".into()),
+            issuer: Some("CN=Edge CA, O=Cloudflare".into()),
+            serial_number: Some("EEEE99".into()),
+            days_remaining: Some(45),
+            chain_verified: Some(true),
+            ..Default::default()
+        });
+        store.targets.push(entry);
+        save_targets_with(&app_store, store).unwrap();
+
+        app_store
+            .save_settings(&AppSettings {
+                ct_master_enabled: true,
+                ct_cache_retention_days: 7,
+                ..AppSettings::default()
+            })
+            .unwrap();
+
+        // 有効キャッシュ（エッジ証明書 EEEE99 とオリジン候補 DD04 を含む）を事前投入
+        let cache = CtCacheRepository::from_paths(app_store.paths());
+        cache
+            .upsert_and_save(
+                "valid-cache.example.com",
+                &[
+                    CtRawCandidate {
+                        issuer_name: "CN=Edge CA, O=Cloudflare".into(),
+                        serial_number: "EEEE99".into(),
+                        san: vec!["valid-cache.example.com".into()],
+                        not_before: format_rfc3339_utc(now - TimeDuration::days(5)).unwrap(),
+                        not_after: format_rfc3339_utc(now + TimeDuration::days(45)).unwrap(),
+                    },
+                    CtRawCandidate {
+                        issuer_name: "C=US, O=Let's Encrypt, CN=R11".into(),
+                        serial_number: "DD04".into(),
+                        san: vec!["valid-cache.example.com".into()],
+                        not_before: format_rfc3339_utc(now - TimeDuration::days(10)).unwrap(),
+                        not_after: format_rfc3339_utc(now + TimeDuration::days(80)).unwrap(),
+                    },
+                ],
+                valid_fetched,
+                7,
+            )
+            .unwrap();
+        let cache_before = fs::read_to_string(cache.cache_file()).unwrap();
+
+        let transport = MockCtTransport::with_responses(vec![Err(CtFetchError::Timeout(
+            "operation timed out".into(),
+        ))]);
+        let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), Some(now));
+
+        let resp = refresh_target_ct_with_ct(
+            &app_store,
+            &ct_ctx,
+            RefreshTargetCtRequest {
+                target_id: "t-cf".into(),
+            },
+        )
+        .await
+        .expect("refresh with valid cache fallback");
+
+        assert_eq!(transport.calls(), 1);
+        assert!(resp.eligible);
+        assert_eq!(resp.ct_result.status, CtStatus::Failed);
+        assert!(resp
+            .ct_result
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("タイムアウト"));
+
+        // 有効キャッシュであっても失敗時にフォールバック（取得時刻＋再抽出候補）が返る
+        let fallback = resp
+            .stale_cache_fallback
+            .as_ref()
+            .expect("valid cache fallback must be returned on refresh failure");
+        assert_eq!(fallback.fetched_at, valid_fetched_str);
+        assert_eq!(fallback.result.status, CtStatus::Ok);
+        assert_eq!(fallback.result.direct_cert_matched, Some(true));
+        assert_eq!(fallback.result.excluded_direct_count, 1);
+        assert_eq!(fallback.result.candidates.len(), 1);
+        assert_eq!(fallback.result.candidates[0].serial_number, "DD04");
+        assert_eq!(
+            fallback.result.cache_meta.as_ref().unwrap(),
+            &CtCacheMetadata {
+                fetched_at: valid_fetched_str.clone(),
+                from_cache: true,
+            }
+        );
+
+        // スナップショットへ永続化され、キャッシュファイル自体は上書きされず保全されている
+        let saved_snap = resp.updated_snapshot.as_ref().unwrap();
+        assert_eq!(saved_snap.ct_result.as_ref().unwrap().status, CtStatus::Failed);
+        assert_eq!(saved_snap.ct_stale_cache_fallback.as_ref(), Some(fallback));
+        assert_eq!(fs::read_to_string(cache.cache_file()).unwrap(), cache_before);
+    }
+
+    #[tokio::test]
+    async fn check_run_ct_failure_returns_stale_cache_fallback_when_cache_exists() {
+        let dir = TempTestDir::new("ct-check-run-stale-fallback");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+        let manager = RunManager::new();
+
+        let now = OffsetDateTime::now_utc();
+        let expired_fetched = now - TimeDuration::days(10);
+        let expired_fetched_str = format_rfc3339_utc(expired_fetched).unwrap();
+
+        let mut store = TargetsStore::default();
+        let mut entry = TargetEntry::new("t-int", "check-fallback.corp.local");
+        entry.port = closed_local_port();
+        entry.kind = TargetKind::Internal;
+        entry.ct_opt_in = true;
+        store.targets.push(entry);
+        save_targets_with(&app_store, store).unwrap();
+
+        let cache = CtCacheRepository::from_paths(app_store.paths());
+        cache
+            .upsert_and_save(
+                "check-fallback.corp.local",
+                &[CtRawCandidate {
+                    issuer_name: "C=US, O=Let's Encrypt, CN=R11".into(),
+                    serial_number: "EE05".into(),
+                    san: vec!["check-fallback.corp.local".into()],
+                    not_before: format_rfc3339_utc(now - TimeDuration::days(15)).unwrap(),
+                    not_after: format_rfc3339_utc(now + TimeDuration::days(75)).unwrap(),
+                }],
+                expired_fetched,
+                7,
+            )
+            .unwrap();
+        let cache_before = fs::read_to_string(cache.cache_file()).unwrap();
+
+        let transport = MockCtTransport::with_responses(vec![Err(CtFetchError::Timeout(
+            "operation timed out".into(),
+        ))]);
+        let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), Some(now));
+
+        let settings = AppSettings {
+            ct_master_enabled: true,
+            ct_consent_by_kind: CtConsentByKind {
+                internal: true,
+                cloudflare: false,
+            },
+            ct_cache_retention_days: 7,
+            ..AppSettings::default()
+        };
+
+        let result = execute_check_run_with_ct(
+            &app_store,
+            &manager,
+            RunnerConfig {
+                timeout: Duration::from_secs(2),
+                settings,
+                proxy_env: ProxyEnv::default(),
+                connect_host_override: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+            ct_ctx,
+            StartCheckRunRequest {
+                run_id: "run-ct-fallback".into(),
+                target_ids: None,
+            },
+            |_| {},
+        )
+        .await
+        .expect("check run returns fallback on ct failure");
+
+        assert_eq!(transport.calls(), 1);
+        assert_eq!(result.updates.len(), 1);
+        let snap = &result.updates[0].snapshot;
+        assert_eq!(snap.ct_result.as_ref().unwrap().status, CtStatus::Failed);
+        let fallback = snap
+            .ct_stale_cache_fallback
+            .as_ref()
+            .expect("check run must attach stale cache fallback on CT failure");
+        assert_eq!(fallback.fetched_at, expired_fetched_str);
+        assert_eq!(fallback.result.status, CtStatus::Ok);
+        assert_eq!(fallback.result.candidates.len(), 1);
+        assert_eq!(fallback.result.candidates[0].serial_number, "EE05");
+        assert_eq!(fs::read_to_string(cache.cache_file()).unwrap(), cache_before);
     }
 
     #[tokio::test]

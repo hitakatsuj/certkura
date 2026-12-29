@@ -341,12 +341,12 @@ export function CtDetailSection({
         )
       ) : null}
 
-      {/* 期限切れキャッシュ＋再照合失敗時の旧キャッシュフォールバック併記 */}
+      {/* 再照合失敗時の旧キャッシュフォールバック併記 */}
       {staleFallback && (
         <div className="ct-stale-fallback">
           <div className="ct-stale-fallback-header">
             <span className="ct-stale-fallback-title">
-              期限切れキャッシュの参考情報
+              旧キャッシュの参考情報
             </span>
             <span
               className="ct-cache-meta"

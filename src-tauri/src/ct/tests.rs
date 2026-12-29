@@ -1149,7 +1149,7 @@ async fn client_sends_expected_url_user_agent_timeout_and_resolved_proxy() {
         "https://crt.sh/?q=app.example.com&output=json&exclude=expired"
     );
     assert_eq!(req.user_agent, format!("CertKura/{}", env!("CARGO_PKG_VERSION")));
-    assert_eq!(req.timeout, Duration::from_secs(30));
+    assert_eq!(req.timeout, Duration::from_secs(60));
     assert_eq!(req.max_response_bytes, MAX_RESPONSE_BYTES);
     let proxy = req.proxy.as_ref().expect("manual proxy resolved");
     assert_eq!(proxy.host, "proxy.corp.local");

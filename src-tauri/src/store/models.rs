@@ -69,7 +69,7 @@ pub enum CheckStatus {
     DirectUnreachable,
 }
 
-/// 保持期間超過キャッシュしかない状態で CT 再照合が失敗した際に併せて保持する旧キャッシュ情報。
+/// 既存キャッシュがある状態で CT 再照合が失敗した際に併せて保持する旧キャッシュ情報（有効・期限切れを問わない）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CtStaleCacheFallback {
@@ -121,7 +121,7 @@ pub struct CertSnapshot {
     /// CT 照合の詳細結果（候補・発行者グループ・代表値・3 状態・キャッシュメタデータ等）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ct_result: Option<CtLookupResult>,
-    /// 保持期間超過キャッシュしかない状態で再照合失敗した場合の旧キャッシュ情報。
+    /// 既存キャッシュがある状態で再照合失敗した場合の旧キャッシュ情報（有効・期限切れを問わない）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ct_stale_cache_fallback: Option<CtStaleCacheFallback>,
     /// エラー時の詳細メッセージ。

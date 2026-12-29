@@ -122,7 +122,7 @@ function CtColumnCell({ badge }: { badge: CtColumnBadge }) {
         className="ct-cell-stack"
         title={
           badge.hasStaleFallback
-            ? `${badge.fullMessage}（詳細ペインに期限切れキャッシュの参考情報あり）`
+            ? `${badge.fullMessage}（詳細ペインに旧キャッシュの参考情報あり）`
             : badge.fullMessage
         }
       >
@@ -617,7 +617,7 @@ function App() {
         setNoticeMessage(
           `${target.fqdn} の CT 再照合に失敗しました${
             response.staleCacheFallback
-              ? "（期限切れキャッシュの参考情報を併記しています）"
+              ? "（旧キャッシュの参考情報を併記しています）"
               : ""
           }。`
         );

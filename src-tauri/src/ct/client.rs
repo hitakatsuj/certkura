@@ -4,7 +4,7 @@
 //! - 通信経路: 既存の [`resolve_proxy_with_credentials`]（手動プロキシ＋資格情報ストア＋環境変数）を利用し、
 //!   プロキシ未設定時は直接接続する
 //! - レート制御: グローバルに 1 リクエスト / 1.5 秒（直列化）
-//! - タイムアウト: 30 秒・リトライなし
+//! - タイムアウト: 60 秒・リトライなし
 //! - 応答サイズ上限: 10 MiB（ストリーム読み込み中に上限超過で即中断）
 //! - User-Agent: `CertKura/<version>`
 //! - テスト可能性: HTTP 取得境界を [`CtHttpTransport`] トレイトで分離し、単体テストでモック差し替え可能にする
@@ -31,8 +31,8 @@ use time::OffsetDateTime;
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::Instant;
 
-/// crt.sh への既定 HTTP タイムアウト（30 秒・リトライなし）。
-pub const DEFAULT_CT_TIMEOUT: Duration = Duration::from_secs(30);
+/// crt.sh への既定 HTTP タイムアウト（60 秒・リトライなし）。
+pub const DEFAULT_CT_TIMEOUT: Duration = Duration::from_secs(60);
 /// crt.sh へのグローバルレート制御間隔（1 リクエスト / 1.5 秒）。
 pub const DEFAULT_RATE_LIMIT_INTERVAL: Duration = Duration::from_millis(1500);
 /// crt.sh のホスト名（プロキシ解決用）。
@@ -169,7 +169,7 @@ pub struct CtHttpRequest {
     pub fqdn: String,
     /// 付与する `User-Agent` ヘッダ値（`CertKura/<version>`）。
     pub user_agent: String,
-    /// タイムアウト（既定 30 秒）。
+    /// タイムアウト（既定 60 秒）。
     pub timeout: Duration,
     /// 応答サイズ上限（バイト、既定 10 MiB）。
     pub max_response_bytes: usize,
@@ -381,7 +381,7 @@ impl Default for CtClient {
 }
 
 impl CtClient {
-    /// 既定構成（`ReqwestCtTransport`・グローバル 1.5 秒レート制御・タイムアウト 30 秒・上限 10 MiB）でクライアントを作成する。
+    /// 既定構成（`ReqwestCtTransport`・グローバル 1.5 秒レート制御・タイムアウト 60 秒・上限 10 MiB）でクライアントを作成する。
     pub fn new() -> Self {
         Self {
             transport: Arc::new(ReqwestCtTransport::new()),
