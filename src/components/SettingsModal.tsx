@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
@@ -37,9 +37,18 @@ export function SettingsModal({
   const [deletingPw, setDeletingPw] = useState(false);
   const [pwNotice, setPwNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) {
+      return;
+    }
+    wasOpenRef.current = true;
+
     setTimeoutSecs(String(settings.timeoutSecs));
     setMaxConcurrency(String(settings.maxConcurrency));
     setCtMasterEnabled(settings.ctMasterEnabled);
