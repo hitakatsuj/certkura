@@ -18,9 +18,10 @@ pub use commands::BootstrapInfo;
 
 #[cfg(feature = "tauri-app")]
 use commands::{
-    BulkImportCommandResponse, BulkImportInput, CheckRunResult, ResultsLoadResponse, RunManager,
-    SaveSettingsRequest, SettingsLoadResponse, StartCheckRunRequest, TargetsLoadResponse,
-    ValidateTargetRequest, ValidateTargetResponse,
+    BulkImportCommandResponse, BulkImportInput, CheckRunResult, RefreshTargetCtRequest,
+    RefreshTargetCtResponse, ResultsLoadResponse, RunManager, SaveSettingsRequest,
+    SettingsLoadResponse, StartCheckRunRequest, TargetsLoadResponse, ValidateTargetRequest,
+    ValidateTargetResponse,
 };
 #[cfg(feature = "tauri-app")]
 use credentials::default_credential_store;
@@ -147,6 +148,16 @@ fn cancel_check_run(run_manager: tauri::State<'_, RunManager>) -> Result<bool, S
     Ok(run_manager.inner().cancel_active().is_some())
 }
 
+/// 単一対象の CT 照合を強制再実行するコマンド（詳細ペイン「CTを再照合」ボタン用）。
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+async fn refresh_target_ct(
+    request: RefreshTargetCtRequest,
+) -> Result<RefreshTargetCtResponse, String> {
+    let app_store = AppStore::resolve().map_err(|e| e.to_string())?;
+    commands::refresh_target_ct_with(&app_store, request).await
+}
+
 #[cfg(feature = "tauri-app")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -165,7 +176,8 @@ pub fn run() {
             delete_proxy_password,
             record_ct_consent,
             start_check_run,
-            cancel_check_run
+            cancel_check_run,
+            refresh_target_ct
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

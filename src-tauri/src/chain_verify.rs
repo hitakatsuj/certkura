@@ -157,6 +157,8 @@ impl ChainVerificationResult {
                 san: leaf.san.clone(),
                 chain_verified: Some(self.chain_verified),
                 ct_status: None,
+                ct_result: None,
+                ct_stale_cache_fallback: None,
                 error_message,
             }
         } else {

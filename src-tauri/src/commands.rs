@@ -5,26 +5,37 @@
 //! 実処理を `*_with` 関数として分離している。
 
 use crate::credentials::{
-    migrate_legacy_proxy_password, ProxyCredentialStore, ProxyPasswordMigrationStatus,
+    default_credential_store, migrate_legacy_proxy_password, ProxyCredentialStore,
+    ProxyPasswordMigrationStatus,
 };
-use crate::runner::{CheckRunner, RunnerConfig};
+use crate::ct::{
+    check_ct_eligibility, extract_ct_result, is_cache_entry_valid, is_ct_eligible, normalize_fqdn,
+    parse_crt_sh_timestamp, CtCacheMetadata, CtCacheRepository, CtClient, CtDeniedReason,
+    CtEligibility, CtLookupParams, CtLookupResult, CtStatus, DirectCertIdentity,
+};
+use crate::runner::{BatchProgressEvent, CheckRunner, RunnerConfig};
 use crate::store::models::{
     CURRENT_SCHEMA_VERSION, DEFAULT_CT_CACHE_RETENTION_DAYS, DEFAULT_TLS_PORT,
 };
 use crate::store::{
-    AppSettings, AppStore, CertSnapshot, CheckResultsSnapshot, CorruptBackupInfo, CtConsentByKind,
-    ManualProxySettings, PublicAppSettings, PublicManualProxySettings, SaveResultsRequest,
-    TargetKind, TargetResultUpdate, TargetsStore,
+    AppSettings, AppStore, CertSnapshot, CheckResultsSnapshot, CheckStatus, CorruptBackupInfo,
+    CtConsentByKind, CtStaleCacheFallback, ManualProxySettings, PublicAppSettings,
+    PublicManualProxySettings, SaveResultsRequest, TargetEntry, TargetKind, TargetResultUpdate,
+    TargetsStore,
 };
 use crate::targets::{
     normalize_target_input, normalize_target_key, parse_bulk_targets, parse_bulk_targets_bytes,
     BulkImportResult,
 };
+use crate::tls_fetch::ProxyEnv;
+use crate::x509::format_rfc3339_utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use time::OffsetDateTime;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// CT キャッシュ保持日数の最大許容値。
@@ -238,6 +249,174 @@ pub struct CheckProgressEventPayload {
     /// 取得されたスナップショット。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<CertSnapshot>,
+    /// CT 照合の完了済み件数（バッチ内に CT 照合対象がある場合のみ設定）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_completed: Option<usize>,
+    /// CT 照合の対象件数（バッチ内に CT 照合対象がある場合のみ設定）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_total: Option<usize>,
+}
+
+/// 単一対象の CT 強制再照合リクエスト（詳細ペイン「CTを再照合」ボタン用）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshTargetCtRequest {
+    /// 再照合する対象 ID（`TargetEntry.id`）。
+    pub target_id: String,
+}
+
+/// 単体 CT 再照合が二重ガードにより拒否された理由（フロントエンド公開 DTO）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CtRefreshDeniedReason {
+    /// 対象種別が「通常」のため照合不可。
+    StandardKindNotAllowed,
+    /// 全体設定の CT マスタースイッチが OFF。
+    MasterDisabled,
+    /// 対象ごとの CT オプトインが OFF。
+    TargetOptInDisabled,
+    /// 内部種別の初回同意が未済。
+    InternalConsentRequired,
+}
+
+impl From<CtDeniedReason> for CtRefreshDeniedReason {
+    fn from(reason: CtDeniedReason) -> Self {
+        match reason {
+            CtDeniedReason::StandardKindNotAllowed => Self::StandardKindNotAllowed,
+            CtDeniedReason::MasterDisabled => Self::MasterDisabled,
+            CtDeniedReason::TargetOptInDisabled => Self::TargetOptInDisabled,
+            CtDeniedReason::InternalConsentRequired => Self::InternalConsentRequired,
+        }
+    }
+}
+
+/// 単一対象の CT 強制再照合レスポンス。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefreshTargetCtResponse {
+    /// 対象エントリ ID。
+    pub target_id: String,
+    /// 二重ガードを通過して照合対象になったか（`false` の場合は未照合で終了）。
+    pub eligible: bool,
+    /// 二重ガード不成立時の拒否理由コード。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_reason: Option<CtRefreshDeniedReason>,
+    /// 二重ガード不成立時の説明メッセージ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_message: Option<String>,
+    /// CT 照合の主結果（ガード不成立時は `not_checked`、再照合失敗時は `failed`）。
+    pub ct_result: CtLookupResult,
+    /// 保持期間超過キャッシュしかない状態で再照合が失敗した場合の旧キャッシュ情報。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_cache_fallback: Option<CtStaleCacheFallback>,
+    /// 永続化反映後の最新スナップショット（ガード不成立時は `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_snapshot: Option<CertSnapshot>,
+}
+
+/// チェック実行・単体再照合で使用する CT 実行依存（テスト差し替え対応）。
+#[derive(Clone)]
+pub struct CtExecutionContext {
+    /// crt.sh クライアント（本番はグローバル 1 req / 1.5s レート制御付き `CtClient::new()`）。
+    pub client: CtClient,
+    /// プロキシ資格情報ストア。
+    pub credentials: Arc<dyn ProxyCredentialStore>,
+    /// プロキシ環境変数スナップショット。
+    pub proxy_env: ProxyEnv,
+    /// CT キャッシュリポジトリ（`ct-cache.json`）。
+    pub cache: CtCacheRepository,
+    /// テスト用の基準時刻上書き（`None` の場合は現在 UTC 時刻を使用）。
+    pub now_override: Option<OffsetDateTime>,
+}
+
+impl CtExecutionContext {
+    /// 本番既定の CT 実行依存（`CtClient::new()`・OS 資格情報ストア・システム環境変数・`ct-cache.json`）を構築する。
+    pub fn from_app_store(app_store: &AppStore) -> Self {
+        Self {
+            client: CtClient::new(),
+            credentials: Arc::from(default_credential_store()),
+            proxy_env: ProxyEnv::from_system(),
+            cache: CtCacheRepository::from_paths(app_store.paths()),
+            now_override: None,
+        }
+    }
+}
+
+struct CtQueueItem {
+    index: usize,
+    target: TargetEntry,
+    direct_cert: Option<DirectCertIdentity>,
+}
+
+struct CtQueueOutcome {
+    index: usize,
+    result: CtLookupResult,
+    stale_cache_fallback: Option<CtStaleCacheFallback>,
+}
+
+fn ct_status_summary(status: CtStatus) -> &'static str {
+    match status {
+        CtStatus::NotChecked => "未照合",
+        CtStatus::Ok => "照合済み",
+        CtStatus::NoRecords => "記録なし",
+        CtStatus::NoValidRecords => "有効な発行記録なし",
+        CtStatus::Failed => "照合失敗",
+    }
+}
+
+fn denied_reason_message(reason: CtDeniedReason) -> &'static str {
+    match reason {
+        CtDeniedReason::StandardKindNotAllowed => "通常種別の対象は CT 照合の対象外です",
+        CtDeniedReason::MasterDisabled => "全体設定の CT 照合マスタースイッチが OFF です",
+        CtDeniedReason::TargetOptInDisabled => "この対象の CT 照合オプトインが OFF です",
+        CtDeniedReason::InternalConsentRequired => {
+            "内部種別の CT 照合を行うには初回同意が必要です"
+        }
+    }
+}
+
+fn apply_ct_result_to_snapshot(
+    snapshot: &mut CertSnapshot,
+    result: CtLookupResult,
+    stale_cache_fallback: Option<CtStaleCacheFallback>,
+) {
+    snapshot.ct_status = Some(ct_status_summary(result.status).to_string());
+    snapshot.ct_result = Some(result);
+    snapshot.ct_stale_cache_fallback = stale_cache_fallback;
+}
+
+/// 保持期間を超過した旧キャッシュが存在する場合、現時点の条件で再抽出したフォールバック情報を組み立てる。
+///
+/// キャッシュが存在しない場合、取得時刻が不正な場合、またはまだ有効期間内の場合は `None` を返す。
+fn build_stale_cache_fallback(
+    cache: &CtCacheRepository,
+    target_fqdn: &str,
+    direct_cert: Option<&DirectCertIdentity>,
+    now: OffsetDateTime,
+    retention_days: u32,
+) -> Option<CtStaleCacheFallback> {
+    let outcome = cache.load().ok()?;
+    let key = normalize_fqdn(target_fqdn);
+    let entry = outcome.data.entries.get(&key)?;
+    parse_crt_sh_timestamp(&entry.fetched_at).ok()?;
+    if is_cache_entry_valid(entry, now, retention_days) {
+        return None;
+    }
+    let cache_meta = CtCacheMetadata {
+        fetched_at: entry.fetched_at.clone(),
+        from_cache: true,
+    };
+    let extracted = extract_ct_result(
+        &entry.candidates,
+        target_fqdn,
+        direct_cert,
+        now,
+        Some(cache_meta),
+    );
+    Some(CtStaleCacheFallback {
+        fetched_at: entry.fetched_at.clone(),
+        result: extracted,
+    })
 }
 
 /// 一括チェック実行コマンドの完了結果。
@@ -657,7 +836,7 @@ pub fn bulk_import_targets_with(
     })
 }
 
-/// 保存済み設定と対象一覧を使って一括チェックを実行し、進捗コールバックへ通知する。
+/// 保存済み設定と対象一覧を使って一括チェック（TLS 取得＋別キュー CT 照合）を実行し、進捗コールバックへ通知する。
 pub async fn execute_check_run_with<F>(
     app_store: &AppStore,
     run_manager: &RunManager,
@@ -674,14 +853,36 @@ where
         settings,
         ..RunnerConfig::default()
     };
-    execute_check_run_with_config(app_store, run_manager, config, request, on_progress).await
+    let ct_ctx = CtExecutionContext::from_app_store(app_store);
+    execute_check_run_with_ct(app_store, run_manager, config, ct_ctx, request, on_progress).await
 }
 
-/// ランナー設定を明示指定して一括チェックを実行する（テスト差し替え対応）。
+/// ランナー設定を明示指定して一括チェックを実行する（既存テスト互換）。
 pub async fn execute_check_run_with_config<F>(
     app_store: &AppStore,
     run_manager: &RunManager,
     config: RunnerConfig,
+    request: StartCheckRunRequest,
+    on_progress: F,
+) -> Result<CheckRunResult, String>
+where
+    F: FnMut(CheckProgressEventPayload) + Send,
+{
+    let ct_ctx = CtExecutionContext::from_app_store(app_store);
+    execute_check_run_with_ct(app_store, run_manager, config, ct_ctx, request, on_progress).await
+}
+
+/// ランナー設定と CT 実行依存を明示指定して一括チェックを実行する（TLS 並列取得と別キュー CT 照合を接続）。
+///
+/// - TLS 取得は [`CheckRunner`] の並列キューで実行する
+/// - CT 照合は二重ガードを通過した対象だけを別キュー（`mpsc`）へ投入し、[`CtClient`] の直列レート制御で実行する
+/// - CT 照合の失敗は `snapshot.ct_result` 内に分離し、TLS 取得本体のステータスや証明書情報を破壊しない
+/// - 中止時は完了済み TLS 結果および完了済み CT 結果をそのまま返し、CT キューの未実行分は未照合（`NotChecked`）とする
+pub async fn execute_check_run_with_ct<F>(
+    app_store: &AppStore,
+    run_manager: &RunManager,
+    config: RunnerConfig,
+    ct_ctx: CtExecutionContext,
     request: StartCheckRunRequest,
     mut on_progress: F,
 ) -> Result<CheckRunResult, String>
@@ -713,37 +914,201 @@ where
     }
 
     let total = selected_targets.len();
-    let runner = CheckRunner::new(config);
-    let progress_run_id = run_id.clone();
-    let progress_cancel = cancel.clone();
+    let eligibilities: Vec<bool> = selected_targets
+        .iter()
+        .map(|target| is_ct_eligible(target, &config.settings))
+        .collect();
+    let ct_total: usize = eligibilities.iter().filter(|&&e| e).count();
 
-    let report = runner
-        .run_batch_with_progress(&selected_targets, cancel, |event| {
-            // キャンセル発火後・キャンセル済みアイテムの遅延進捗通知は抑止する
-            if progress_cancel.is_cancelled() || event.outcome.cancelled {
-                return;
+    let (tls_tx, mut tls_rx) = mpsc::unbounded_channel::<BatchProgressEvent>();
+    let (ct_req_tx, mut ct_req_rx) = mpsc::unbounded_channel::<CtQueueItem>();
+    let (ct_res_tx, mut ct_res_rx) = mpsc::unbounded_channel::<CtQueueOutcome>();
+
+    // 1. TLS 並列取得タスク（既存の CheckRunner）
+    let tls_runner = CheckRunner::new(config.clone());
+    let tls_targets = selected_targets.clone();
+    let tls_cancel = cancel.clone();
+    let tls_handle = tokio::spawn(async move {
+        tls_runner
+            .run_batch_with_progress(&tls_targets, tls_cancel, move |event| {
+                let _ = tls_tx.send(event);
+            })
+            .await
+    });
+
+    // 2. TLS とは別キューの CT 照合ワーカー（二重ガード通過対象のみ受け取り、CtClient の直列レート制御を使用）
+    let ct_handle = if ct_total > 0 {
+        let ct_client = ct_ctx.client.clone();
+        let ct_settings = config.settings.clone();
+        let ct_proxy_env = ct_ctx.proxy_env.clone();
+        let ct_credentials = Arc::clone(&ct_ctx.credentials);
+        let ct_cache = ct_ctx.cache.clone();
+        let ct_now_override = ct_ctx.now_override;
+        let ct_cancel = cancel.clone();
+        Some(tokio::spawn(async move {
+            while let Some(item) = tokio::select! {
+                biased;
+                () = ct_cancel.cancelled() => None,
+                msg = ct_req_rx.recv() => msg,
+            } {
+                if ct_cancel.is_cancelled() {
+                    break;
+                }
+                let now = ct_now_override.unwrap_or_else(OffsetDateTime::now_utc);
+                let ct_result = tokio::select! {
+                    biased;
+                    () = ct_cancel.cancelled() => break,
+                    res = ct_client.lookup_target(CtLookupParams {
+                        target: &item.target,
+                        settings: &ct_settings,
+                        proxy_env: &ct_proxy_env,
+                        credentials: ct_credentials.as_ref(),
+                        cache: &ct_cache,
+                        direct_cert: item.direct_cert.as_ref(),
+                        force_refresh: false,
+                        now,
+                    }) => res,
+                };
+                let stale_cache_fallback = if ct_result.status == CtStatus::Failed {
+                    build_stale_cache_fallback(
+                        &ct_cache,
+                        &item.target.fqdn,
+                        item.direct_cert.as_ref(),
+                        now,
+                        ct_settings.ct_cache_retention_days,
+                    )
+                } else {
+                    None
+                };
+                let _ = ct_res_tx.send(CtQueueOutcome {
+                    index: item.index,
+                    result: ct_result,
+                    stale_cache_fallback,
+                });
             }
-            on_progress(CheckProgressEventPayload {
-                run_id: progress_run_id.clone(),
-                completed: event.completed,
-                total: event.total,
-                target_id: event.outcome.target_id,
-                cancelled: event.outcome.cancelled,
-                snapshot: event.outcome.snapshot,
-            });
-        })
-        .await;
+        }))
+    } else {
+        drop(ct_res_tx);
+        drop(ct_req_rx);
+        None
+    };
 
-    let updates: Vec<TargetResultUpdate> = report
-        .outcomes
+    // 3. コーディネータ: TLS 完了を順次 CT キューへ橋渡しし、両方の進捗・結果を集約する
+    let mut snapshots: Vec<Option<CertSnapshot>> = vec![None; total];
+    let mut ct_req_tx = if ct_total > 0 { Some(ct_req_tx) } else { None };
+    let mut tls_done = false;
+    let mut ct_done = ct_total == 0;
+    let mut tls_completed = 0usize;
+    let mut ct_completed = 0usize;
+
+    while !tls_done || !ct_done {
+        tokio::select! {
+            tls_msg = tls_rx.recv(), if !tls_done => {
+                match tls_msg {
+                    Some(event) => {
+                        tls_completed = event.completed;
+                        if event.outcome.cancelled {
+                            continue;
+                        }
+                        let Some(mut snap) = event.outcome.snapshot else {
+                            continue;
+                        };
+                        // 既定で CT は未照合（ガード不成立または CT キュー未実行で中止された場合もこの値を維持）
+                        apply_ct_result_to_snapshot(&mut snap, CtLookupResult::not_checked(), None);
+
+                        let idx = event.index;
+                        if idx < total {
+                            snapshots[idx] = Some(snap.clone());
+                            if eligibilities[idx]
+                                && !cancel.is_cancelled()
+                                && let Some(tx) = &ct_req_tx
+                            {
+                                let direct_cert = event
+                                    .outcome
+                                    .verification
+                                    .as_ref()
+                                    .and_then(|v| v.leaf.as_ref())
+                                    .map(DirectCertIdentity::from_parsed_cert)
+                                    .or_else(|| DirectCertIdentity::from_snapshot(&snap));
+                                let _ = tx.send(CtQueueItem {
+                                    index: idx,
+                                    target: selected_targets[idx].clone(),
+                                    direct_cert,
+                                });
+                            }
+                        }
+
+                        if !cancel.is_cancelled() {
+                            on_progress(CheckProgressEventPayload {
+                                run_id: run_id.clone(),
+                                completed: tls_completed,
+                                total,
+                                target_id: event.outcome.target_id,
+                                cancelled: false,
+                                snapshot: Some(snap),
+                                ct_completed: (ct_total > 0).then_some(ct_completed),
+                                ct_total: (ct_total > 0).then_some(ct_total),
+                            });
+                        }
+                    }
+                    None => {
+                        tls_done = true;
+                        // 全 TLS が終了したので CT キューの送信端を閉じる
+                        ct_req_tx = None;
+                    }
+                }
+            }
+            ct_msg = ct_res_rx.recv(), if !ct_done => {
+                match ct_msg {
+                    Some(ct_out) => {
+                        ct_completed += 1;
+                        if ct_out.index < total
+                            && let Some(snap) = snapshots[ct_out.index].as_mut()
+                        {
+                            apply_ct_result_to_snapshot(
+                                snap,
+                                ct_out.result,
+                                ct_out.stale_cache_fallback,
+                            );
+                            if !cancel.is_cancelled() {
+                                on_progress(CheckProgressEventPayload {
+                                    run_id: run_id.clone(),
+                                    completed: tls_completed,
+                                    total,
+                                    target_id: selected_targets[ct_out.index].id.clone(),
+                                    cancelled: false,
+                                    snapshot: Some(snap.clone()),
+                                    ct_completed: Some(ct_completed),
+                                    ct_total: Some(ct_total),
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        ct_done = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let report = tls_handle
+        .await
+        .map_err(|e| format!("TLS チェック実行タスクが異常終了しました: {e}"))?;
+    if let Some(handle) = ct_handle {
+        let _ = handle.await;
+    }
+
+    let finished_dt = OffsetDateTime::now_utc();
+    let finished_at = format_rfc3339_utc(finished_dt).unwrap_or(report.finished_at);
+
+    let updates: Vec<TargetResultUpdate> = snapshots
         .into_iter()
-        .filter_map(|outcome| {
-            if outcome.cancelled {
-                return None;
-            }
-            let snapshot: CertSnapshot = outcome.snapshot?;
+        .enumerate()
+        .filter_map(|(idx, snap)| {
+            let snapshot = snap?;
             Some(TargetResultUpdate {
-                target_id: outcome.target_id,
+                target_id: selected_targets[idx].id.clone(),
                 snapshot,
             })
         })
@@ -751,12 +1116,128 @@ where
 
     Ok(CheckRunResult {
         run_id,
-        cancelled: report.cancelled,
+        cancelled: report.cancelled || cancel.is_cancelled(),
         started_at: report.started_at,
-        finished_at: report.finished_at,
+        finished_at,
         total,
         completed_count: updates.len(),
         updates,
+    })
+}
+
+/// 単一対象だけを強制的に CT 再照合する（本番既定の CT 実行依存を使用）。
+pub async fn refresh_target_ct_with(
+    app_store: &AppStore,
+    request: RefreshTargetCtRequest,
+) -> Result<RefreshTargetCtResponse, String> {
+    let ct_ctx = CtExecutionContext::from_app_store(app_store);
+    refresh_target_ct_with_ct(app_store, &ct_ctx, request).await
+}
+
+/// 単一対象だけを強制的に CT 再照合する（テスト差し替え対応）。
+///
+/// - 二重ガード不成立時は一切通信・キャッシュ操作せず `eligible: false` と理由を返す
+/// - キャッシュ有効期間内でも `force_refresh: true` で再照会する（取得・パース成功時のみ上書き、失敗時は既存キャッシュを保持）
+/// - 保持期間超過キャッシュしかない状態で再照合が失敗した場合、`ct_result.status == CtStatus::Failed` を主結果としつつ
+///   `stale_cache_fallback` に旧キャッシュの取得時刻と再抽出候補を併せて返す
+/// - 照合結果は対象エントリの `latest_snapshot` に反映して永続化する（TLS 結果や `previous_snapshot` は維持）
+pub async fn refresh_target_ct_with_ct(
+    app_store: &AppStore,
+    ct_ctx: &CtExecutionContext,
+    request: RefreshTargetCtRequest,
+) -> Result<RefreshTargetCtResponse, String> {
+    let target_id = request.target_id.trim();
+    if target_id.is_empty() {
+        return Err("targetId が空です".to_string());
+    }
+
+    let targets_store = app_store.load_targets().map_err(|e| e.to_string())?.data;
+    let settings = app_store.load_settings().map_err(|e| e.to_string())?.data;
+    let Some(target) = targets_store
+        .targets
+        .into_iter()
+        .find(|t| t.id == target_id)
+    else {
+        return Err(format!("指定された対象が見つかりません: {target_id}"));
+    };
+
+    if let CtEligibility::Denied(reason) = check_ct_eligibility(&target, &settings) {
+        return Ok(RefreshTargetCtResponse {
+            target_id: target.id,
+            eligible: false,
+            denied_reason: Some(CtRefreshDeniedReason::from(reason)),
+            denied_message: Some(denied_reason_message(reason).to_string()),
+            ct_result: CtLookupResult::not_checked(),
+            stale_cache_fallback: None,
+            updated_snapshot: None,
+        });
+    }
+
+    let direct_cert = target
+        .latest_snapshot
+        .as_ref()
+        .and_then(DirectCertIdentity::from_snapshot);
+    let now = ct_ctx.now_override.unwrap_or_else(OffsetDateTime::now_utc);
+
+    let ct_result = ct_ctx
+        .client
+        .lookup_target(CtLookupParams {
+            target: &target,
+            settings: &settings,
+            proxy_env: &ct_ctx.proxy_env,
+            credentials: ct_ctx.credentials.as_ref(),
+            cache: &ct_ctx.cache,
+            direct_cert: direct_cert.as_ref(),
+            force_refresh: true,
+            now,
+        })
+        .await;
+
+    let stale_cache_fallback = if ct_result.status == CtStatus::Failed {
+        build_stale_cache_fallback(
+            &ct_ctx.cache,
+            &target.fqdn,
+            direct_cert.as_ref(),
+            now,
+            settings.ct_cache_retention_days,
+        )
+    } else {
+        None
+    };
+
+    let mut latest_store = app_store.load_targets().map_err(|e| e.to_string())?.data;
+    let updated_snapshot = if let Some(entry) = latest_store
+        .targets
+        .iter_mut()
+        .find(|t| t.id == target.id)
+    {
+        let mut snap = entry.latest_snapshot.clone().unwrap_or_else(|| {
+            let checked_at = format_rfc3339_utc(now)
+                .unwrap_or_else(|_| now.unix_timestamp().to_string());
+            CertSnapshot {
+                checked_at,
+                status: CheckStatus::Unchecked,
+                ..Default::default()
+            }
+        });
+        apply_ct_result_to_snapshot(&mut snap, ct_result.clone(), stale_cache_fallback.clone());
+        entry.latest_snapshot = Some(snap.clone());
+        app_store
+            .save_targets(&latest_store)
+            .map_err(|e| e.to_string())?;
+        Some(snap)
+    } else {
+        None
+    };
+
+    Ok(RefreshTargetCtResponse {
+        target_id: target.id,
+        eligible: true,
+        denied_reason: None,
+        denied_message: None,
+        ct_result,
+        stale_cache_fallback,
+        updated_snapshot,
     })
 }
 
@@ -1611,5 +2092,1149 @@ mod tests {
         assert_eq!(progress_events[0].run_id, "run-3");
         assert_eq!(progress_events[0].completed, 1);
         assert_eq!(progress_events[0].total, 1);
+    }
+
+    // =========================================================================
+    // C2a: チェック実行への CT 照合接続・単体再照合コマンドテスト（モック完結）
+    // =========================================================================
+
+    use crate::ct::{
+        CtFetchError, CtHttpRequest, CtHttpResponse, CtHttpTransport, CtRawCandidate,
+        GlobalRateLimiter,
+    };
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+    };
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor};
+    use rustls::ServerConfig;
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use time::Duration as TimeDuration;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    enum MockStep {
+        Immediate(Result<CtHttpResponse, CtFetchError>),
+        Delayed {
+            delay: Duration,
+            response: Result<CtHttpResponse, CtFetchError>,
+        },
+    }
+
+    struct MockCtTransport {
+        steps: Mutex<VecDeque<MockStep>>,
+        requested_fqdns: Mutex<Vec<String>>,
+        call_count: AtomicUsize,
+    }
+
+    impl MockCtTransport {
+        fn with_responses(responses: Vec<Result<CtHttpResponse, CtFetchError>>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(responses.into_iter().map(MockStep::Immediate).collect()),
+                requested_fqdns: Mutex::new(Vec::new()),
+                call_count: AtomicUsize::new(0),
+            })
+        }
+
+        fn with_steps(steps: Vec<MockStep>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(steps.into()),
+                requested_fqdns: Mutex::new(Vec::new()),
+                call_count: AtomicUsize::new(0),
+            })
+        }
+
+        fn ok_json(json: &str) -> Result<CtHttpResponse, CtFetchError> {
+            Ok(CtHttpResponse {
+                status_code: 200,
+                content_type: Some("application/json".to_string()),
+                body: json.as_bytes().to_vec(),
+            })
+        }
+
+        fn http_error(code: u16) -> Result<CtHttpResponse, CtFetchError> {
+            Ok(CtHttpResponse {
+                status_code: code,
+                content_type: Some("text/plain".to_string()),
+                body: format!("error {code}").into_bytes(),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.call_count.load(Ordering::SeqCst)
+        }
+
+        fn fqdns(&self) -> Vec<String> {
+            self.requested_fqdns.lock().unwrap().clone()
+        }
+    }
+
+    impl CtHttpTransport for MockCtTransport {
+        fn fetch<'a>(
+            &'a self,
+            request: &'a CtHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<CtHttpResponse, CtFetchError>> + Send + 'a>> {
+            self.call_count.fetch_add(1, Ordering::SeqCst);
+            self.requested_fqdns
+                .lock()
+                .unwrap()
+                .push(request.fqdn.clone());
+            let step = self.steps.lock().unwrap().pop_front().unwrap_or_else(|| {
+                MockStep::Immediate(Err(CtFetchError::Network(
+                    "mock queue exhausted (unexpected request)".to_string(),
+                )))
+            });
+            Box::pin(async move {
+                match step {
+                    MockStep::Immediate(res) => res,
+                    MockStep::Delayed { delay, response } => {
+                        tokio::time::sleep(delay).await;
+                        response
+                    }
+                }
+            })
+        }
+    }
+
+    fn make_mock_ct_context(
+        app_store: &AppStore,
+        transport: Arc<MockCtTransport>,
+        now_override: Option<OffsetDateTime>,
+    ) -> CtExecutionContext {
+        let dyn_transport: Arc<dyn CtHttpTransport> = transport;
+        CtExecutionContext {
+            client: CtClient::with_transport_and_rate_limiter(
+                dyn_transport,
+                Arc::new(GlobalRateLimiter::new(Duration::ZERO)),
+            ),
+            credentials: Arc::new(InMemoryCredentialStore::new()),
+            proxy_env: ProxyEnv::default(),
+            cache: CtCacheRepository::from_paths(app_store.paths()),
+            now_override,
+        }
+    }
+
+    fn spawn_test_tls_server(
+        fqdn: &str,
+        ca_cn: &str,
+        serial_bytes: Vec<u8>,
+    ) -> (u16, TrustAnchor<'static>, String, tokio::task::JoinHandle<()>) {
+        let now = OffsetDateTime::now_utc();
+
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name.push(DnType::CommonName, ca_cn);
+        ca_params
+            .distinguished_name
+            .push(DnType::OrganizationName, "Test CA Org");
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        ca_params.not_before = now - TimeDuration::days(10);
+        ca_params.not_after = now + TimeDuration::days(365);
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let anchor =
+            webpki::anchor_from_trusted_cert(&CertificateDer::from(ca_cert.der().to_vec()))
+                .unwrap()
+                .to_owned();
+
+        let mut leaf_params = CertificateParams::new(vec![fqdn.to_string()]).unwrap();
+        leaf_params.distinguished_name.push(DnType::CommonName, fqdn);
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        leaf_params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial_bytes));
+        leaf_params.not_before = now - TimeDuration::days(1);
+        leaf_params.not_after = now + TimeDuration::days(60);
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let parsed = crate::x509::X509Parser::parse_der(leaf_cert.der()).unwrap();
+        let normalized_serial = parsed.serial_number.clone();
+
+        let provider = crate::tls_fetch::ring_crypto_provider();
+        let certs = vec![CertificateDer::from(leaf_cert.der().to_vec())];
+        let key = PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap();
+        let cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(cfg));
+
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        let listener = TcpListener::from_std(std_listener).unwrap();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acc.accept(stream).await;
+                });
+            }
+        });
+
+        (port, anchor, normalized_serial, handle)
+    }
+
+    fn closed_local_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    fn ct_json_for_period(
+        issuer_name: &str,
+        serial: &str,
+        san: &str,
+        now: OffsetDateTime,
+    ) -> String {
+        let nb = format_rfc3339_utc(now - TimeDuration::days(5)).unwrap();
+        let na = format_rfc3339_utc(now + TimeDuration::days(85)).unwrap();
+        format!(
+            r#"[{{"issuer_name":"{issuer_name}","serial_number":"{serial}","name_value":"{san}","not_before":"{nb}","not_after":"{na}"}}]"#
+        )
+    }
+
+    #[tokio::test]
+    async fn check_run_ct_only_queries_eligible_targets_passes_direct_cert_and_persists_results() {
+        let dir = TempTestDir::new("ct-check-run-guard");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+        let manager = RunManager::new();
+
+        let (tls_port, anchor, edge_serial, server_handle) =
+            spawn_test_tls_server("cdn.example.com", "Edge Test CA", vec![0x01, 0x02, 0x03, 0x04]);
+        let closed_port = closed_local_port();
+        let now = OffsetDateTime::now_utc();
+
+        // 4 対象: Standard / Cloudflare(opt-in OFF) / Cloudflare(opt-in ON) / Internal(opt-in ON)
+        let mut store = TargetsStore::default();
+
+        let mut t_std = TargetEntry::new("t-std", "std.example.com");
+        t_std.port = closed_port;
+        t_std.kind = TargetKind::Standard;
+        t_std.ct_opt_in = false;
+        store.targets.push(t_std);
+
+        let mut t_cf_off = TargetEntry::new("t-cf-off", "cf-off.example.com");
+        t_cf_off.port = closed_port;
+        t_cf_off.kind = TargetKind::Cloudflare;
+        t_cf_off.ct_opt_in = false;
+        store.targets.push(t_cf_off);
+
+        let mut t_cf_on = TargetEntry::new("t-cf-on", "cdn.example.com");
+        t_cf_on.port = tls_port;
+        t_cf_on.kind = TargetKind::Cloudflare;
+        t_cf_on.ct_opt_in = true;
+        store.targets.push(t_cf_on);
+
+        let mut t_int_on = TargetEntry::new("t-int-on", "int.corp.local");
+        t_int_on.port = closed_port;
+        t_int_on.kind = TargetKind::Internal;
+        t_int_on.ct_opt_in = true;
+        store.targets.push(t_int_on);
+
+        save_targets_with(&app_store, store).unwrap();
+
+        let nb = format_rfc3339_utc(now - TimeDuration::days(10)).unwrap();
+        let na = format_rfc3339_utc(now + TimeDuration::days(80)).unwrap();
+
+        // cdn.example.com 用: 直接取得エッジ証明書とオリジン証明書候補の両方を返す
+        let cf_ct_json = format!(
+            r#"[
+              {{"issuer_name":"O=Test CA Org, CN=Edge Test CA","serial_number":"{edge_serial}","name_value":"cdn.example.com","not_before":"{nb}","not_after":"{na}"}},
+              {{"issuer_name":"C=US, O=Let's Encrypt, CN=R11","serial_number":"AA11BB22","name_value":"cdn.example.com","not_before":"{nb}","not_after":"{na}"}}
+            ]"#
+        );
+        // int.corp.local 用
+        let int_ct_json = ct_json_for_period(
+            "C=US, O=Let's Encrypt, CN=R11",
+            "CC33DD44",
+            "int.corp.local",
+            now,
+        );
+
+        let transport = MockCtTransport::with_responses(vec![
+            MockCtTransport::ok_json(&cf_ct_json),
+            MockCtTransport::ok_json(&int_ct_json),
+        ]);
+        let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), Some(now));
+
+        let settings = AppSettings {
+            ct_master_enabled: true,
+            ct_consent_by_kind: CtConsentByKind {
+                internal: true,
+                cloudflare: false,
+            },
+            ct_cache_retention_days: 7,
+            ..AppSettings::default()
+        };
+
+        let mut progress_events = Vec::new();
+        let result = execute_check_run_with_ct(
+            &app_store,
+            &manager,
+            RunnerConfig {
+                max_concurrency: 1, // 決定的な順序でモック応答を消費
+                timeout: Duration::from_secs(5),
+                settings: settings.clone(),
+                proxy_env: ProxyEnv::default(),
+                custom_trust_anchors: Some(Arc::new(vec![anchor.clone()])),
+                connect_host_override: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+            ct_ctx,
+            StartCheckRunRequest {
+                run_id: "run-ct-guard".into(),
+                target_ids: None,
+            },
+            |ev| progress_events.push(ev),
+        )
+        .await
+        .expect("check run with ct");
+
+        // ガード通過の 2 件（cdn.example.com と int.corp.local）だけ通信が発生
+        assert_eq!(transport.calls(), 2);
+        let requested = transport.fqdns();
+        assert_eq!(requested, vec!["cdn.example.com", "int.corp.local"]);
+        assert!(!result.cancelled);
+        assert_eq!(result.updates.len(), 4);
+
+        // ガード不成立の 2 件は未照合
+        let std_upd = result.updates.iter().find(|u| u.target_id == "t-std").unwrap();
+        assert_eq!(
+            std_upd.snapshot.ct_result.as_ref().unwrap().status,
+            CtStatus::NotChecked
+        );
+        let cf_off_upd = result
+            .updates
+            .iter()
+            .find(|u| u.target_id == "t-cf-off")
+            .unwrap();
+        assert_eq!(
+            cf_off_upd.snapshot.ct_result.as_ref().unwrap().status,
+            CtStatus::NotChecked
+        );
+
+        // Cloudflare(opt-in ON): 直接取得証明書と一致判定されエッジ除外されたうえでオリジン候補が残る
+        let cf_on_upd = result
+            .updates
+            .iter()
+            .find(|u| u.target_id == "t-cf-on")
+            .unwrap();
+        assert_eq!(cf_on_upd.snapshot.status, CheckStatus::Ok);
+        let cf_ct = cf_on_upd.snapshot.ct_result.clone().unwrap();
+        assert_eq!(cf_ct.status, CtStatus::Ok);
+        assert_eq!(cf_ct.direct_cert_matched, Some(true));
+        assert_eq!(cf_ct.excluded_direct_count, 1);
+        assert_eq!(cf_ct.candidates.len(), 1);
+        assert_eq!(cf_ct.candidates[0].serial_number, "AA11BB22");
+        assert!(cf_ct.representative.is_some());
+        assert_eq!(cf_ct.cache_meta.as_ref().unwrap().from_cache, false);
+
+        // Internal(opt-in ON + 同意済): 直接取得不可でも CT 照合結果と代表値が入る
+        let int_on_upd = result
+            .updates
+            .iter()
+            .find(|u| u.target_id == "t-int-on")
+            .unwrap();
+        assert_eq!(int_on_upd.snapshot.status, CheckStatus::DirectUnreachable);
+        let int_ct = int_on_upd.snapshot.ct_result.as_ref().unwrap();
+        assert_eq!(int_ct.status, CtStatus::Ok);
+        assert_eq!(int_ct.direct_cert_matched, None);
+        assert_eq!(int_ct.candidates.len(), 1);
+        assert_eq!(int_ct.candidates[0].serial_number, "CC33DD44");
+        assert!(int_ct.representative.is_some());
+
+        // 既存 save_results / load_results 経由で CT 結果がそのまま永続化・復元されること
+        let persisted = save_results_with(
+            &app_store,
+            SaveResultsRequest {
+                last_run_at: Some(result.finished_at.clone()),
+                updates: result.updates,
+            },
+        )
+        .expect("save results with ct");
+        let reloaded = load_results_with(&app_store).expect("reload results with ct");
+        assert_eq!(reloaded.results, persisted);
+        let saved_cf = reloaded
+            .results
+            .results
+            .iter()
+            .find(|r| r.target_id == "t-cf-on")
+            .unwrap();
+        assert_eq!(
+            saved_cf
+                .latest_snapshot
+                .as_ref()
+                .unwrap()
+                .ct_result
+                .as_ref()
+                .unwrap(),
+            &cf_ct
+        );
+
+        // 内部同意 OFF かつマスター OFF の場合は一切通信が発生しないことも確認
+        let zero_transport = MockCtTransport::with_responses(vec![]);
+        let zero_ctx = make_mock_ct_context(&app_store, Arc::clone(&zero_transport), Some(now));
+        let off_settings = AppSettings {
+            ct_master_enabled: false,
+            ct_consent_by_kind: CtConsentByKind {
+                internal: true,
+                cloudflare: true,
+            },
+            ..AppSettings::default()
+        };
+        let off_res = execute_check_run_with_ct(
+            &app_store,
+            &manager,
+            RunnerConfig {
+                timeout: Duration::from_secs(5),
+                settings: off_settings,
+                proxy_env: ProxyEnv::default(),
+                custom_trust_anchors: Some(Arc::new(vec![anchor])),
+                connect_host_override: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+            zero_ctx,
+            StartCheckRunRequest {
+                run_id: "run-ct-master-off".into(),
+                target_ids: None,
+            },
+            |_| {},
+        )
+        .await
+        .expect("master off check run");
+        assert_eq!(zero_transport.calls(), 0);
+        assert!(off_res.updates.iter().all(|u| {
+            u.snapshot.ct_result.as_ref().unwrap().status == CtStatus::NotChecked
+        }));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn check_run_ct_uses_valid_cache_without_network_call() {
+        let dir = TempTestDir::new("ct-check-run-cache");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+        let manager = RunManager::new();
+
+        let now = OffsetDateTime::now_utc();
+        let fetched_at = now - TimeDuration::days(1);
+
+        let mut store = TargetsStore::default();
+        let mut entry = TargetEntry::new("t-cached", "cached.example.com");
+        entry.port = closed_local_port();
+        entry.kind = TargetKind::Cloudflare;
+        entry.ct_opt_in = true;
+        store.targets.push(entry);
+        save_targets_with(&app_store, store).unwrap();
+
+        // 有効期間内のキャッシュを事前投入
+        let cache = CtCacheRepository::from_paths(app_store.paths());
+        cache
+            .upsert_and_save(
+                "cached.example.com",
+                &[CtRawCandidate {
+                    issuer_name: "C=US, O=Let's Encrypt, CN=R11".into(),
+                    serial_number: "99AABBCC".into(),
+                    san: vec!["cached.example.com".into()],
+                    not_before: format_rfc3339_utc(now - TimeDuration::days(10)).unwrap(),
+                    not_after: format_rfc3339_utc(now + TimeDuration::days(80)).unwrap(),
+                }],
+                fetched_at,
+                7,
+            )
+            .unwrap();
+
+        let transport = MockCtTransport::with_responses(vec![]);
+        let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), Some(now));
+
+        let settings = AppSettings {
+            ct_master_enabled: true,
+            ct_cache_retention_days: 7,
+            ..AppSettings::default()
+        };
+
+        let result = execute_check_run_with_ct(
+            &app_store,
+            &manager,
+            RunnerConfig {
+                timeout: Duration::from_secs(2),
+                settings,
+                proxy_env: ProxyEnv::default(),
+                connect_host_override: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+            ct_ctx,
+            StartCheckRunRequest {
+                run_id: "run-ct-cache".into(),
+                target_ids: None,
+            },
+            |_| {},
+        )
+        .await
+        .expect("cached check run");
+
+        // 有効キャッシュがあるため crt.sh への通信は一切発生しない
+        assert_eq!(transport.calls(), 0);
+        let ct = result.updates[0].snapshot.ct_result.as_ref().unwrap();
+        assert_eq!(ct.status, CtStatus::Ok);
+        assert_eq!(ct.candidates.len(), 1);
+        assert_eq!(ct.candidates[0].serial_number, "99AABBCC");
+        let meta = ct.cache_meta.as_ref().unwrap();
+        assert!(meta.from_cache);
+        assert_eq!(meta.fetched_at, format_rfc3339_utc(fetched_at).unwrap());
+    }
+
+    #[tokio::test]
+    async fn check_run_ct_failure_is_isolated_from_tls_success() {
+        let dir = TempTestDir::new("ct-failure-isolation");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+        let manager = RunManager::new();
+
+        let (tls_port, anchor, _, server_handle) = spawn_test_tls_server(
+            "tls-ok.example.com",
+            "Trusted Local CA",
+            vec![0x11, 0x22, 0x33],
+        );
+
+        let mut store = TargetsStore::default();
+        let mut entry = TargetEntry::new("t-1", "tls-ok.example.com");
+        entry.port = tls_port;
+        entry.kind = TargetKind::Cloudflare;
+        entry.ct_opt_in = true;
+        store.targets.push(entry);
+        save_targets_with(&app_store, store).unwrap();
+
+        let transport = MockCtTransport::with_responses(vec![MockCtTransport::http_error(503)]);
+        let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), None);
+
+        let settings = AppSettings {
+            ct_master_enabled: true,
+            ..AppSettings::default()
+        };
+
+        let result = execute_check_run_with_ct(
+            &app_store,
+            &manager,
+            RunnerConfig {
+                timeout: Duration::from_secs(5),
+                settings,
+                proxy_env: ProxyEnv::default(),
+                custom_trust_anchors: Some(Arc::new(vec![anchor])),
+                connect_host_override: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+            ct_ctx,
+            StartCheckRunRequest {
+                run_id: "run-ct-fail-isolated".into(),
+                target_ids: None,
+            },
+            |_| {},
+        )
+        .await
+        .expect("check run succeeds despite ct failure");
+
+        assert_eq!(transport.calls(), 1);
+        assert_eq!(result.updates.len(), 1);
+
+        let snap = &result.updates[0].snapshot;
+        // TLS 本体の結果は正常のまま残る
+        assert_eq!(snap.status, CheckStatus::Ok);
+        assert_eq!(snap.chain_verified, Some(true));
+        assert!(snap.error_message.is_none());
+        assert!(snap.subject.is_some());
+        assert!(snap.days_remaining.is_some());
+
+        // CT 結果だけが照合失敗として分離保持される
+        assert_eq!(snap.ct_status.as_deref(), Some("照合失敗"));
+        let ct = snap.ct_result.as_ref().unwrap();
+        assert_eq!(ct.status, CtStatus::Failed);
+        assert!(ct.error_message.as_deref().unwrap().contains("503"));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_target_ct_respects_double_guard_without_network_calls() {
+        let dir = TempTestDir::new("ct-refresh-guard");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+
+        let mut store = TargetsStore::default();
+        store.targets.push(TargetEntry::new("t-std", "std.example.com"));
+
+        let mut cf_off = TargetEntry::new("t-cf-off", "cf-off.example.com");
+        cf_off.kind = TargetKind::Cloudflare;
+        cf_off.ct_opt_in = false;
+        store.targets.push(cf_off);
+
+        let mut cf_on = TargetEntry::new("t-cf-on", "cf-on.example.com");
+        cf_on.kind = TargetKind::Cloudflare;
+        cf_on.ct_opt_in = true;
+        store.targets.push(cf_on);
+
+        let mut int_on = TargetEntry::new("t-int-on", "int.corp.local");
+        int_on.kind = TargetKind::Internal;
+        int_on.ct_opt_in = true;
+        store.targets.push(int_on);
+
+        save_targets_with(&app_store, store).unwrap();
+
+        let transport = MockCtTransport::with_responses(vec![]);
+        let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), None);
+
+        // 1. マスタースイッチ OFF -> MasterDisabled
+        app_store
+            .save_settings(&AppSettings {
+                ct_master_enabled: false,
+                ..AppSettings::default()
+            })
+            .unwrap();
+        let r_master = refresh_target_ct_with_ct(
+            &app_store,
+            &ct_ctx,
+            RefreshTargetCtRequest {
+                target_id: "t-cf-on".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r_master.eligible);
+        assert_eq!(
+            r_master.denied_reason,
+            Some(CtRefreshDeniedReason::MasterDisabled)
+        );
+        assert!(r_master.denied_message.is_some());
+        assert_eq!(r_master.ct_result.status, CtStatus::NotChecked);
+        assert!(r_master.updated_snapshot.is_none());
+
+        // 2. マスター ON・内部同意 OFF で残り 3 パターンを検証
+        app_store
+            .save_settings(&AppSettings {
+                ct_master_enabled: true,
+                ct_consent_by_kind: CtConsentByKind {
+                    internal: false,
+                    cloudflare: false,
+                },
+                ..AppSettings::default()
+            })
+            .unwrap();
+
+        let r_std = refresh_target_ct_with_ct(
+            &app_store,
+            &ct_ctx,
+            RefreshTargetCtRequest {
+                target_id: "t-std".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r_std.eligible);
+        assert_eq!(
+            r_std.denied_reason,
+            Some(CtRefreshDeniedReason::StandardKindNotAllowed)
+        );
+
+        let r_opt = refresh_target_ct_with_ct(
+            &app_store,
+            &ct_ctx,
+            RefreshTargetCtRequest {
+                target_id: "t-cf-off".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r_opt.eligible);
+        assert_eq!(
+            r_opt.denied_reason,
+            Some(CtRefreshDeniedReason::TargetOptInDisabled)
+        );
+
+        let r_int = refresh_target_ct_with_ct(
+            &app_store,
+            &ct_ctx,
+            RefreshTargetCtRequest {
+                target_id: "t-int-on".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r_int.eligible);
+        assert_eq!(
+            r_int.denied_reason,
+            Some(CtRefreshDeniedReason::InternalConsentRequired)
+        );
+
+        // 4 件とも一切通信していない
+        assert_eq!(transport.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_target_ct_overwrites_valid_cache_on_success_and_preserves_cache_on_failure() {
+        let dir = TempTestDir::new("ct-refresh-cache-lifecycle");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+
+        let now = OffsetDateTime::now_utc();
+        let initial_fetched = now - TimeDuration::days(1);
+        let initial_fetched_str = format_rfc3339_utc(initial_fetched).unwrap();
+
+        let mut store = TargetsStore::default();
+        let mut entry = TargetEntry::new("t-cf", "refresh.example.com");
+        entry.kind = TargetKind::Cloudflare;
+        entry.ct_opt_in = true;
+        entry.record_snapshot(CertSnapshot {
+            checked_at: format_rfc3339_utc(now - TimeDuration::days(2)).unwrap(),
+            status: CheckStatus::Ok,
+            days_remaining: Some(80),
+            ..Default::default()
+        });
+        entry.record_snapshot(CertSnapshot {
+            checked_at: format_rfc3339_utc(now - TimeDuration::hours(1)).unwrap(),
+            status: CheckStatus::Ok,
+            subject: Some("CN=refresh.example.com".into()),
+            issuer: Some("CN=Edge CA, O=Cloudflare".into()),
+            serial_number: Some("EEEE01".into()),
+            days_remaining: Some(50),
+            chain_verified: Some(true),
+            ..Default::default()
+        });
+        store.targets.push(entry);
+        save_targets_with(&app_store, store).unwrap();
+
+        app_store
+            .save_settings(&AppSettings {
+                ct_master_enabled: true,
+                ct_cache_retention_days: 7,
+                ..AppSettings::default()
+            })
+            .unwrap();
+
+        // 有効期間内のキャッシュ（シリアル AA01）を事前投入
+        let cache = CtCacheRepository::from_paths(app_store.paths());
+        cache
+            .upsert_and_save(
+                "refresh.example.com",
+                &[CtRawCandidate {
+                    issuer_name: "C=US, O=Let's Encrypt, CN=R11".into(),
+                    serial_number: "AA01".into(),
+                    san: vec!["refresh.example.com".into()],
+                    not_before: format_rfc3339_utc(now - TimeDuration::days(10)).unwrap(),
+                    not_after: format_rfc3339_utc(now + TimeDuration::days(60)).unwrap(),
+                }],
+                initial_fetched,
+                7,
+            )
+            .unwrap();
+
+        let fresh_json = ct_json_for_period(
+            "C=US, O=Let's Encrypt, CN=R11",
+            "BB02",
+            "refresh.example.com",
+            now,
+        );
+        let transport = MockCtTransport::with_responses(vec![
+            MockCtTransport::http_error(502),
+            MockCtTransport::ok_json(&fresh_json),
+        ]);
+        let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), Some(now));
+
+        // 1. 有効キャッシュがある状態で強制再照合が失敗 -> 既存キャッシュは無傷のまま保持される
+        let fail_resp = refresh_target_ct_with_ct(
+            &app_store,
+            &ct_ctx,
+            RefreshTargetCtRequest {
+                target_id: "t-cf".into(),
+            },
+        )
+        .await
+        .expect("failed refresh returns structured result");
+        assert_eq!(transport.calls(), 1);
+        assert!(fail_resp.eligible);
+        assert_eq!(fail_resp.ct_result.status, CtStatus::Failed);
+        assert!(fail_resp.stale_cache_fallback.is_none());
+
+        let preserved = cache
+            .get_valid_entry("refresh.example.com", now, 7)
+            .unwrap()
+            .expect("existing valid cache must remain intact");
+        assert_eq!(preserved.fetched_at, initial_fetched_str);
+        assert_eq!(preserved.candidates.len(), 1);
+        assert_eq!(preserved.candidates[0].serial_number, "AA01");
+
+        // TLS スナップショット本体と previous_snapshot も壊れていない
+        let after_fail = app_store.load_targets().unwrap().data;
+        assert_eq!(
+            after_fail.targets[0].latest_snapshot.as_ref().unwrap().status,
+            CheckStatus::Ok
+        );
+        assert_eq!(
+            after_fail.targets[0]
+                .latest_snapshot
+                .as_ref()
+                .unwrap()
+                .days_remaining,
+            Some(50)
+        );
+        assert_eq!(
+            after_fail.targets[0]
+                .previous_snapshot
+                .as_ref()
+                .unwrap()
+                .days_remaining,
+            Some(80)
+        );
+
+        // 2. 有効キャッシュ期間内でも再照合成功 -> 強制取得してキャッシュを上書き
+        let ok_resp = refresh_target_ct_with_ct(
+            &app_store,
+            &ct_ctx,
+            RefreshTargetCtRequest {
+                target_id: "t-cf".into(),
+            },
+        )
+        .await
+        .expect("successful refresh");
+        assert_eq!(transport.calls(), 2);
+        assert!(ok_resp.eligible);
+        assert_eq!(ok_resp.ct_result.status, CtStatus::Ok);
+        assert_eq!(ok_resp.ct_result.cache_meta.as_ref().unwrap().from_cache, false);
+        assert_eq!(ok_resp.ct_result.candidates.len(), 1);
+        assert_eq!(ok_resp.ct_result.candidates[0].serial_number, "BB02");
+        assert!(ok_resp.stale_cache_fallback.is_none());
+
+        let updated_cache = cache
+            .get_valid_entry("refresh.example.com", now, 7)
+            .unwrap()
+            .expect("updated cache exists");
+        assert_eq!(updated_cache.fetched_at, format_rfc3339_utc(now).unwrap());
+        assert_eq!(updated_cache.candidates[0].serial_number, "BB02");
+
+        // targets.json の latest_snapshot にも反映されている
+        let after_ok = app_store.load_targets().unwrap().data;
+        assert_eq!(
+            after_ok.targets[0]
+                .latest_snapshot
+                .as_ref()
+                .unwrap()
+                .ct_result
+                .as_ref()
+                .unwrap()
+                .candidates[0]
+                .serial_number,
+            "BB02"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_target_ct_returns_stale_cache_fallback_when_expired_and_refresh_fails() {
+        let dir = TempTestDir::new("ct-refresh-stale-fallback");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+
+        let now = OffsetDateTime::now_utc();
+        let expired_fetched = now - TimeDuration::days(10); // 保持期間 7 日を超過
+        let expired_fetched_str = format_rfc3339_utc(expired_fetched).unwrap();
+
+        let mut store = TargetsStore::default();
+        let mut entry = TargetEntry::new("t-int", "stale.corp.local");
+        entry.kind = TargetKind::Internal;
+        entry.ct_opt_in = true;
+        store.targets.push(entry);
+        save_targets_with(&app_store, store).unwrap();
+
+        app_store
+            .save_settings(&AppSettings {
+                ct_master_enabled: true,
+                ct_consent_by_kind: CtConsentByKind {
+                    internal: true,
+                    cloudflare: false,
+                },
+                ct_cache_retention_days: 7,
+                ..AppSettings::default()
+            })
+            .unwrap();
+
+        // 期限切れキャッシュ（10 日前取得、シリアル CC03）を投入
+        let cache = CtCacheRepository::from_paths(app_store.paths());
+        cache
+            .upsert_and_save(
+                "stale.corp.local",
+                &[CtRawCandidate {
+                    issuer_name: "C=US, O=Let's Encrypt, CN=R11".into(),
+                    serial_number: "CC03".into(),
+                    san: vec!["stale.corp.local".into()],
+                    not_before: format_rfc3339_utc(now - TimeDuration::days(20)).unwrap(),
+                    not_after: format_rfc3339_utc(now + TimeDuration::days(70)).unwrap(),
+                }],
+                expired_fetched,
+                7,
+            )
+            .unwrap();
+
+        let transport = MockCtTransport::with_responses(vec![Err(CtFetchError::Network(
+            "crt.sh connection refused".into(),
+        ))]);
+        let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), Some(now));
+
+        let resp = refresh_target_ct_with_ct(
+            &app_store,
+            &ct_ctx,
+            RefreshTargetCtRequest {
+                target_id: "t-int".into(),
+            },
+        )
+        .await
+        .expect("refresh with stale fallback");
+
+        assert_eq!(transport.calls(), 1);
+        assert!(resp.eligible);
+
+        // 主結果は照合失敗
+        assert_eq!(resp.ct_result.status, CtStatus::Failed);
+        assert!(resp
+            .ct_result
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("connection refused"));
+
+        // 古いキャッシュの取得時刻と再抽出候補が併せて返る
+        let fallback = resp
+            .stale_cache_fallback
+            .as_ref()
+            .expect("stale cache fallback must be returned");
+        assert_eq!(fallback.fetched_at, expired_fetched_str);
+        assert_eq!(fallback.result.status, CtStatus::Ok);
+        assert_eq!(fallback.result.candidates.len(), 1);
+        assert_eq!(fallback.result.candidates[0].serial_number, "CC03");
+        assert!(fallback.result.representative.is_some());
+        assert_eq!(
+            fallback.result.cache_meta.as_ref().unwrap(),
+            &CtCacheMetadata {
+                fetched_at: expired_fetched_str.clone(),
+                from_cache: true,
+            }
+        );
+
+        // スナップショットにも併せて永続化され、ct-cache.json の旧キャッシュも壊れていない
+        let saved_snap = resp.updated_snapshot.as_ref().unwrap();
+        assert_eq!(saved_snap.ct_result.as_ref().unwrap().status, CtStatus::Failed);
+        assert_eq!(saved_snap.ct_stale_cache_fallback.as_ref(), Some(fallback));
+        let raw_cache = cache.load().unwrap().data;
+        assert!(raw_cache.entries.contains_key("stale.corp.local"));
+    }
+
+    #[tokio::test]
+    async fn check_run_cancel_preserves_completed_ct_and_marks_unexecuted_ct_as_not_checked() {
+        let dir = TempTestDir::new("ct-check-run-cancel");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+        let manager = RunManager::new();
+
+        let now = OffsetDateTime::now_utc();
+        let closed_port = closed_local_port();
+
+        // 3 件目用に接続だけ受けて応答しないスタールサーバーを用意
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = stall_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let mut store = TargetsStore::default();
+
+        let mut t1 = TargetEntry::new("t-ct-1", "first.corp.local");
+        t1.port = closed_port;
+        t1.kind = TargetKind::Internal;
+        t1.ct_opt_in = true;
+        store.targets.push(t1);
+
+        let mut t2 = TargetEntry::new("t-ct-2", "second.corp.local");
+        t2.port = closed_port;
+        t2.kind = TargetKind::Internal;
+        t2.ct_opt_in = true;
+        store.targets.push(t2);
+
+        let mut t3 = TargetEntry::new("t-tls-stall", "stall.example.com");
+        t3.port = stall_port;
+        t3.kind = TargetKind::Standard;
+        store.targets.push(t3);
+
+        save_targets_with(&app_store, store).unwrap();
+
+        let first_json = ct_json_for_period(
+            "C=US, O=Let's Encrypt, CN=R11",
+            "11AA22BB",
+            "first.corp.local\\nsecond.corp.local",
+            now,
+        );
+        let second_json = ct_json_for_period(
+            "C=US, O=Let's Encrypt, CN=R11",
+            "33CC44DD",
+            "first.corp.local\\nsecond.corp.local",
+            now,
+        );
+
+        // 1 件目の CT は即成功、2 件目の CT は長時間待機（その間にキャンセル発火）
+        let transport = MockCtTransport::with_steps(vec![
+            MockStep::Immediate(MockCtTransport::ok_json(&first_json)),
+            MockStep::Delayed {
+                delay: Duration::from_secs(10),
+                response: MockCtTransport::ok_json(&second_json),
+            },
+        ]);
+        let ct_ctx = make_mock_ct_context(&app_store, Arc::clone(&transport), Some(now));
+
+        let settings = AppSettings {
+            ct_master_enabled: true,
+            ct_consent_by_kind: CtConsentByKind {
+                internal: true,
+                cloudflare: false,
+            },
+            ..AppSettings::default()
+        };
+
+        let cancel_manager = manager.clone();
+        let mut tls_completed_count = 0usize;
+        let mut ct_first_completed = false;
+        let result = execute_check_run_with_ct(
+            &app_store,
+            &manager,
+            RunnerConfig {
+                max_concurrency: 3,
+                timeout: Duration::from_secs(10),
+                settings,
+                proxy_env: ProxyEnv::default(),
+                connect_host_override: Some("127.0.0.1".into()),
+                ..Default::default()
+            },
+            ct_ctx,
+            StartCheckRunRequest {
+                run_id: "run-ct-cancel".into(),
+                target_ids: None,
+            },
+            |ev| {
+                if ev.ct_completed == Some(1) {
+                    ct_first_completed = true;
+                }
+                if ev.completed > tls_completed_count {
+                    tls_completed_count = ev.completed;
+                }
+                // t-ct-1 と t-ct-2 の TLS が完了し、かつ 1 件目の CT が完了した直後にキャンセルする
+                if tls_completed_count >= 2 && ct_first_completed {
+                    cancel_manager.cancel_active();
+                }
+            },
+        )
+        .await
+        .expect("cancelled check run completes cleanly");
+
+        assert!(result.cancelled);
+        assert!(!manager.is_running());
+
+        // TLS がスタールしていた t-tls-stall は完了済み更新に含まれない
+        assert!(result.updates.iter().all(|u| u.target_id != "t-tls-stall"));
+        assert_eq!(result.updates.len(), 2);
+
+        // 完了済みの 1 件は CT 結果が保持され、CT キュー未実行（中断）のもう 1 件は未照合扱いになる
+        let ok_ct_count = result
+            .updates
+            .iter()
+            .filter(|u| u.snapshot.ct_result.as_ref().unwrap().status == CtStatus::Ok)
+            .count();
+        let not_checked_count = result
+            .updates
+            .iter()
+            .filter(|u| u.snapshot.ct_result.as_ref().unwrap().status == CtStatus::NotChecked)
+            .count();
+        assert_eq!(ok_ct_count, 1);
+        assert_eq!(not_checked_count, 1);
+
+        // 既存 save_results で完了済み結果（CT 完了分＋CT 未照合分）を保存できること
+        let saved = save_results_with(
+            &app_store,
+            SaveResultsRequest {
+                last_run_at: Some(result.finished_at),
+                updates: result.updates,
+            },
+        )
+        .expect("save partial cancelled results");
+        assert_eq!(
+            saved
+                .results
+                .iter()
+                .filter(|r| r.latest_snapshot.is_some())
+                .count(),
+            2
+        );
+
+        stall_task.abort();
+    }
+
+    #[test]
+    fn ct_command_dtos_serialize_to_expected_typescript_camel_case_keys() {
+        let denied = RefreshTargetCtResponse {
+            target_id: "t-1".into(),
+            eligible: false,
+            denied_reason: Some(CtRefreshDeniedReason::InternalConsentRequired),
+            denied_message: Some("内部種別の CT 照合を行うには初回同意が必要です".into()),
+            ct_result: CtLookupResult::not_checked(),
+            stale_cache_fallback: None,
+            updated_snapshot: None,
+        };
+        let denied_json: serde_json::Value = serde_json::to_value(&denied).unwrap();
+        assert_eq!(denied_json["targetId"], "t-1");
+        assert_eq!(denied_json["eligible"], false);
+        assert_eq!(denied_json["deniedReason"], "internal_consent_required");
+        assert!(denied_json["deniedMessage"].is_string());
+        assert_eq!(denied_json["ctResult"]["status"], "not_checked");
+        assert!(denied_json.get("staleCacheFallback").is_none());
+        assert!(denied_json.get("updatedSnapshot").is_none());
+
+        let snap = CertSnapshot {
+            checked_at: "2026-12-29T00:00:00Z".into(),
+            status: CheckStatus::Ok,
+            ct_status: Some("照合失敗".into()),
+            ct_result: Some(CtLookupResult::failed("http 503")),
+            ct_stale_cache_fallback: Some(CtStaleCacheFallback {
+                fetched_at: "2026-12-10T00:00:00Z".into(),
+                result: CtLookupResult::no_records(None, None),
+            }),
+            ..Default::default()
+        };
+        let snap_json: serde_json::Value = serde_json::to_value(&snap).unwrap();
+        assert_eq!(snap_json["ctStatus"], "照合失敗");
+        assert_eq!(snap_json["ctResult"]["status"], "failed");
+        assert_eq!(
+            snap_json["ctStaleCacheFallback"]["fetchedAt"],
+            "2026-12-10T00:00:00Z"
+        );
+        assert_eq!(
+            snap_json["ctStaleCacheFallback"]["result"]["status"],
+            "no_records"
+        );
+
+        let prog = CheckProgressEventPayload {
+            run_id: "run-1".into(),
+            completed: 2,
+            total: 3,
+            target_id: "t-1".into(),
+            cancelled: false,
+            snapshot: Some(snap),
+            ct_completed: Some(1),
+            ct_total: Some(2),
+        };
+        let prog_json: serde_json::Value = serde_json::to_value(&prog).unwrap();
+        assert_eq!(prog_json["ctCompleted"], 1);
+        assert_eq!(prog_json["ctTotal"], 2);
     }
 }

@@ -35,8 +35,9 @@ webpki-roots = "1"
 x509-parser = { version = "0.16", features = ["verify"] }
 sha2 = "0.10"
 base64 = "0.22"
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 idna = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "charset", "gzip"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }

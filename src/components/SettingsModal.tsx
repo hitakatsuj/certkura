@@ -279,7 +279,8 @@ export function SettingsModal({
                   </span>
                 </label>
                 <p className="field-help">
-                  CT 照合は後のフェーズで有効になります。現時点では設定の保存のみです。
+                  ON にすると、CT オプトインが有効な「Cloudflare配下」「内部」種別の対象に対して
+                  crt.sh 照合を実行します（内部種別は初回同意が必要です）。
                 </p>
               </div>
 

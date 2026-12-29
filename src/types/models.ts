@@ -22,6 +22,8 @@ export interface CertSnapshot {
   san: string[];
   chainVerified?: boolean;
   ctStatus?: string;
+  ctResult?: CtLookupResult;
+  ctStaleCacheFallback?: CtStaleCacheFallback;
   errorMessage?: string;
 }
 
@@ -199,6 +201,8 @@ export interface CheckProgressEventPayload {
   targetId: string;
   cancelled: boolean;
   snapshot?: CertSnapshot;
+  ctCompleted?: number;
+  ctTotal?: number;
 }
 
 export interface CheckRunResult {
@@ -240,4 +244,83 @@ export const CHECK_STATUS_LABELS: Record<CheckStatus, string> = {
   expired: "期限切れ",
   error: "取得失敗",
   direct_unreachable: "直接取得不可（CTのみ）",
+};
+
+export type CtStatus =
+  | "not_checked"
+  | "ok"
+  | "no_records"
+  | "no_valid_records"
+  | "failed";
+
+export interface CtCandidate {
+  issuerName: string;
+  issuerDisplay: string;
+  serialNumber: string;
+  san: string[];
+  notBefore: string;
+  notAfter: string;
+  isValidNow: boolean;
+  matchesDirectCert: boolean;
+}
+
+export interface CtIssuerGroup {
+  issuerKey: string;
+  issuerDisplay: string;
+  candidates: CtCandidate[];
+}
+
+export interface CtRepresentative {
+  candidate: CtCandidate;
+  earlyExpiryWarning: boolean;
+  earliestValidNotAfter?: string;
+}
+
+export interface CtCacheMetadata {
+  fetchedAt: string;
+  fromCache: boolean;
+}
+
+export interface CtLookupResult {
+  status: CtStatus;
+  candidates: CtCandidate[];
+  issuerGroups: CtIssuerGroup[];
+  representative?: CtRepresentative;
+  directCertMatched?: boolean;
+  excludedDirectCount: number;
+  cacheMeta?: CtCacheMetadata;
+  errorMessage?: string;
+}
+
+export interface CtStaleCacheFallback {
+  fetchedAt: string;
+  result: CtLookupResult;
+}
+
+export interface RefreshTargetCtRequest {
+  targetId: string;
+}
+
+export type CtRefreshDeniedReason =
+  | "standard_kind_not_allowed"
+  | "master_disabled"
+  | "target_opt_in_disabled"
+  | "internal_consent_required";
+
+export interface RefreshTargetCtResponse {
+  targetId: string;
+  eligible: boolean;
+  deniedReason?: CtRefreshDeniedReason;
+  deniedMessage?: string;
+  ctResult: CtLookupResult;
+  staleCacheFallback?: CtStaleCacheFallback;
+  updatedSnapshot?: CertSnapshot;
+}
+
+export const CT_STATUS_LABELS: Record<CtStatus, string> = {
+  not_checked: "未照合",
+  ok: "照合済み",
+  no_records: "記録なし",
+  no_valid_records: "有効な発行記録なし",
+  failed: "照合失敗",
 };

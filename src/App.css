@@ -328,20 +328,41 @@ textarea:focus-visible {
 .progress-inline {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.progress-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.progress-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted);
 }
 
 .progress-track {
-  width: 120px;
+  width: 110px;
   height: 7px;
   background-color: var(--border);
   border-radius: var(--radius);
   overflow: hidden;
 }
 
+.progress-track-ct {
+  width: 88px;
+}
+
 .progress-fill {
   height: 100%;
   background-color: var(--navy);
+}
+
+.progress-fill-ct {
+  background-color: #4f587f;
 }
 
 .progress-count {
@@ -357,7 +378,7 @@ textarea:focus-visible {
 /* メイン分割領域 */
 .workspace-split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 390px;
+  grid-template-columns: minmax(0, 1fr) 430px;
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -502,12 +523,111 @@ textarea:focus-visible {
   color: var(--status-danger);
 }
 
-/* 直接取得不可（CTのみ）・未確認: 中立グレー #6B7280 */
+/* 直接取得不可（CTのみ）・未確認・CT中立不明: 中立グレー #6B7280 */
 .status-direct_unreachable,
-.status-unchecked {
+.status-unchecked,
+.status-neutral-ct {
   background-color: var(--status-neutral-bg);
   border-color: #d1d5db;
   color: var(--status-neutral);
+}
+
+.status-cell-stack,
+.metric-cell-stack,
+.ct-cell-stack {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.muted-dash {
+  color: var(--ink-muted);
+}
+
+.ct-source-tag {
+  display: inline-block;
+  font-family: "Yu Gothic", "Meiryo", sans-serif;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: var(--radius);
+  background-color: var(--status-neutral-bg);
+  border: 1px solid #d1d5db;
+  color: var(--status-neutral);
+  line-height: 1.45;
+}
+
+.ct-early-date-note {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--status-warn-ink);
+}
+
+/* CT 状態チップ（D1 仕様準拠: 柿色は不使用） */
+.ct-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1.5px 6px;
+  border-radius: var(--radius);
+  border: 1px solid transparent;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.ct-chip-ok {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--status-ok);
+  padding-left: 1px;
+}
+
+.ct-chip-warn {
+  background-color: var(--status-warn-bg);
+  border-color: var(--status-warn);
+  color: var(--status-warn-ink);
+}
+
+.ct-chip-danger {
+  background-color: var(--surface);
+  border-color: var(--status-danger);
+  color: var(--status-danger);
+}
+
+.ct-chip-neutral {
+  background-color: var(--status-neutral-bg);
+  border-color: #d1d5db;
+  color: var(--status-neutral);
+}
+
+/* Cloudflare 配下の一覧用・控えめな CT 照合済み印 */
+.ct-subtle-mark {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius);
+  background-color: var(--paper);
+  border: 1px solid var(--border);
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.ct-sub-note {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ct-sub-note-danger {
+  color: var(--status-danger);
 }
 
 /* 種別タグ */
@@ -600,6 +720,263 @@ textarea:focus-visible {
   font-size: 12px;
   font-weight: 700;
   color: var(--ink-muted);
+}
+
+.detail-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.detail-section-header h3 {
+  margin: 0;
+}
+
+/* 詳細ペイン CT セクション */
+.ct-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.ct-cache-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+  background-color: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 1.5px 6px;
+}
+
+.ct-feedback-box {
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.ct-feedback-denied {
+  background-color: var(--status-warn-bg);
+  border: 1px solid var(--status-warn);
+  color: var(--status-warn-ink);
+}
+
+.ct-feedback-error {
+  background-color: var(--status-danger-bg);
+  border: 1px solid var(--status-danger);
+  color: var(--status-danger);
+}
+
+.ct-feedback-info {
+  background-color: var(--paper);
+  border: 1px solid var(--border);
+  color: var(--ink);
+}
+
+.ct-error-detail {
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius);
+  background-color: var(--status-danger-bg);
+  border: 1px solid var(--status-danger);
+  color: var(--status-danger);
+  font-size: 11.5px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.ct-weak-note {
+  margin: 0 0 8px 0;
+  padding: 5px 8px;
+  border-radius: var(--radius);
+  background-color: var(--paper);
+  border: 1px solid var(--border);
+  color: var(--status-neutral);
+  font-size: 11.5px;
+}
+
+.ct-early-expiry-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius);
+  background-color: var(--status-warn-bg);
+  border: 1px solid var(--status-warn);
+  color: var(--status-warn-ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.ct-rep-summary {
+  margin-bottom: 10px;
+  padding: 8px 9px;
+  background-color: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.ct-candidates-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.ct-disclaimer {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  background-color: var(--paper);
+  border-left: 3px solid var(--status-neutral);
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.ct-issuer-group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background-color: var(--surface);
+}
+
+.ct-issuer-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  background-color: var(--paper);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.ct-issuer-group-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ct-issuer-group-count {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.ct-mini-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.ct-mini-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.ct-mini-table thead th {
+  text-align: left;
+  padding: 5px 7px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  background-color: var(--surface);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.ct-mini-table tbody td {
+  padding: 5px 7px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.ct-mini-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.ct-row-inactive {
+  background-color: var(--paper);
+  color: var(--ink-muted);
+}
+
+.ct-col-issuer {
+  min-width: 96px;
+  max-width: 128px;
+  word-break: break-word;
+}
+
+.ct-col-validity {
+  white-space: nowrap;
+}
+
+.ct-col-serial {
+  min-width: 90px;
+  word-break: break-all;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.ct-row-badges {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+
+.ct-inline-tag {
+  display: inline-block;
+  font-family: "Yu Gothic", "Meiryo", sans-serif;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: var(--radius);
+  line-height: 1.45;
+}
+
+.ct-inline-tag-rep {
+  background-color: #eef0f6;
+  border: 1px solid #c5cadb;
+  color: var(--navy);
+}
+
+.ct-inline-tag-neutral {
+  background-color: var(--status-neutral-bg);
+  border: 1px solid #d1d5db;
+  color: var(--status-neutral);
+}
+
+.ct-stale-fallback {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.ct-stale-fallback-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.ct-stale-fallback-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--status-neutral);
 }
 
 .kv-list {
