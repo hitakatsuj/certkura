@@ -1,5 +1,14 @@
 export type TargetKind = "standard" | "cloudflare" | "internal";
 
+export type ListSortKey =
+  | "days_remaining"
+  | "not_after"
+  | "fqdn"
+  | "kind"
+  | "status";
+
+export type SortDirection = "asc" | "desc";
+
 export type CheckStatus =
   | "unchecked"
   | "ok"
@@ -64,6 +73,9 @@ export interface AppSettings {
   maxConcurrency: number;
   ctMasterEnabled: boolean;
   ctConsentByKind: CtConsentByKind;
+  listSortKey: ListSortKey;
+  listSortDirection: SortDirection;
+  groupByIssuer: boolean;
 }
 
 export type MigrationState = "not_needed" | "migrated" | "pending";
@@ -87,6 +99,9 @@ export interface SaveSettingsRequest {
   maxConcurrency?: number;
   ctMasterEnabled?: boolean;
   ctConsentByKind?: CtConsentByKind;
+  listSortKey?: ListSortKey;
+  listSortDirection?: SortDirection;
+  groupByIssuer?: boolean;
 }
 
 export interface TargetResultEntry {
@@ -228,6 +243,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     internal: false,
     cloudflare: false,
   },
+  listSortKey: "days_remaining",
+  listSortDirection: "asc",
+  groupByIssuer: false,
 };
 
 export const TARGET_KIND_LABELS: Record<TargetKind, string> = {

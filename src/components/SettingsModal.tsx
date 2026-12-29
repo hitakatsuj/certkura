@@ -172,6 +172,9 @@ export function SettingsModal({
       maxConcurrency: parsedConcurrency,
       ctMasterEnabled,
       ctConsentByKind: settings.ctConsentByKind,
+      listSortKey: settings.listSortKey,
+      listSortDirection: settings.listSortDirection,
+      groupByIssuer: settings.groupByIssuer,
     };
 
     setSaving(true);

@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -13,8 +20,11 @@ import {
   type CheckRunResult,
   type CheckStatus,
   type CorruptBackupInfo,
+  type ListSortKey,
   type ProxyPasswordMigrationStatus,
   type RefreshTargetCtResponse,
+  type SaveSettingsRequest,
+  type SortDirection,
   type TargetEntry,
   type TargetKind,
   type TargetsLoadResponse,
@@ -35,6 +45,14 @@ import {
   type CtColumnBadge,
   type ListPrimaryStatusTone,
 } from "./utils/ctDisplay";
+import {
+  computeSnapshotDiff,
+  filterTargetEntries,
+  groupTargetRowsByIssuer,
+  nextSortState,
+  sortTargetRows,
+  type TargetListRow,
+} from "./utils/listView";
 import "./App.css";
 
 function getEntryStatus(entry: TargetEntry): CheckStatus {
@@ -171,6 +189,61 @@ function CtColumnCell({ badge }: { badge: CtColumnBadge }) {
   );
 }
 
+function ChangedFromPreviousBadge() {
+  return <span className="diff-changed-badge">前回から変更</span>;
+}
+
+function SortableColumnHeader({
+  label,
+  sortKey,
+  activeKey,
+  direction,
+  onSort,
+}: {
+  label: string;
+  sortKey: ListSortKey;
+  activeKey: ListSortKey;
+  direction: SortDirection;
+  onSort: (key: ListSortKey) => void;
+}) {
+  const isActive = activeKey === sortKey;
+  const ariaSort = isActive
+    ? direction === "asc"
+      ? "ascending"
+      : "descending"
+    : "none";
+  const currentDirLabel = isActive
+    ? direction === "asc"
+      ? "昇順"
+      : "降順"
+    : "未選択";
+  const nextDirLabel = isActive && direction === "asc" ? "降順" : "昇順";
+
+  return (
+    <th
+      aria-sort={ariaSort}
+      className={isActive ? "th-sortable th-sort-active" : "th-sortable"}
+    >
+      <button
+        type="button"
+        className="sort-header-btn"
+        onClick={() => onSort(sortKey)}
+        title={`${label}（現在: ${currentDirLabel}／クリックで${nextDirLabel}に並び替え）`}
+      >
+        <span>{label}</span>
+        <span
+          className={
+            isActive ? "sort-indicator sort-indicator-active" : "sort-indicator"
+          }
+          aria-hidden="true"
+        >
+          {isActive ? (direction === "asc" ? "▲" : "▼") : "⇅"}
+        </span>
+      </button>
+    </th>
+  );
+}
+
 function App() {
   const [targets, setTargets] = useState<TargetEntry[]>([]);
   const [schemaVersion, setSchemaVersion] = useState<number>(1);
@@ -178,8 +251,14 @@ function App() {
   const [selectedId, setSelectedId] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [kindFilter, setKindFilter] = useState<"all" | TargetKind>("all");
+  const [collapsedIssuerGroups, setCollapsedIssuerGroups] = useState<
+    Set<string>
+  >(() => new Set());
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
+  const bootstrapLoadedRef = useRef<boolean>(false);
+  const prefSaveChainRef = useRef<Promise<void>>(Promise.resolve());
   const [dataDir, setDataDir] = useState<string>("");
   const [recoveryNotices, setRecoveryNotices] = useState<CorruptBackupInfo[]>(
     []
@@ -251,14 +330,99 @@ function App() {
     );
   }, []);
 
+  const applySettings = useCallback((next: AppSettings) => {
+    settingsRef.current = next;
+    setSettings(next);
+  }, []);
+
+  const persistListPreferences = useCallback(
+    (
+      patch: Partial<
+        Pick<
+          AppSettings,
+          "listSortKey" | "listSortDirection" | "groupByIssuer"
+        >
+      >
+    ) => {
+      const next: AppSettings = {
+        ...settingsRef.current,
+        ...patch,
+      };
+      settingsRef.current = next;
+      setSettings(next);
+
+      if (!bootstrapLoadedRef.current) {
+        return;
+      }
+
+      const request: SaveSettingsRequest = {
+        schemaVersion: next.schemaVersion,
+        manualProxy: next.manualProxy,
+        ctCacheRetentionDays: next.ctCacheRetentionDays,
+        proxyPassword: { mode: "keep" },
+        timeoutSecs: next.timeoutSecs,
+        maxConcurrency: next.maxConcurrency,
+        ctMasterEnabled: next.ctMasterEnabled,
+        ctConsentByKind: next.ctConsentByKind,
+        listSortKey: next.listSortKey,
+        listSortDirection: next.listSortDirection,
+        groupByIssuer: next.groupByIssuer,
+      };
+
+      prefSaveChainRef.current = prefSaveChainRef.current
+        .then(async () => {
+          await invoke<AppSettings>("save_settings", { request });
+        })
+        .catch((err: unknown) => {
+          setNoticeMessage(`一覧表示設定の保存に失敗しました: ${String(err)}`);
+        });
+    },
+    []
+  );
+
+  const handleSortHeaderClick = useCallback(
+    (clickedKey: ListSortKey) => {
+      const next = nextSortState(
+        settingsRef.current.listSortKey,
+        settingsRef.current.listSortDirection,
+        clickedKey
+      );
+      persistListPreferences({
+        listSortKey: next.key,
+        listSortDirection: next.direction,
+      });
+    },
+    [persistListPreferences]
+  );
+
+  const handleToggleGroupByIssuer = useCallback(
+    (enabled: boolean) => {
+      persistListPreferences({ groupByIssuer: enabled });
+    },
+    [persistListPreferences]
+  );
+
+  const handleToggleIssuerGroupCollapse = useCallback((groupKey: string) => {
+    setCollapsedIssuerGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupKey)) {
+        next.delete(groupKey);
+      } else {
+        next.add(groupKey);
+      }
+      return next;
+    });
+  }, []);
+
   // 初期データ読み込み
   useEffect(() => {
     let active = true;
     invoke<BootstrapInfo>("get_bootstrap_info")
       .then((info) => {
         if (!active) return;
+        bootstrapLoadedRef.current = true;
         setDataDir(info.dataDir);
-        setSettings(info.settings);
+        applySettings(info.settings);
         setRecoveryNotices(info.recoveryNotices);
         setProxyMigration(info.proxyPasswordMigration);
         applyTargetsStore(info.targetsStore);
@@ -277,7 +441,7 @@ function App() {
     return () => {
       active = false;
     };
-  }, [applyTargetsStore]);
+  }, [applySettings, applyTargetsStore]);
 
   // D2a 進捗シンク（Tauri イベント）購読
   useEffect(() => {
@@ -333,28 +497,8 @@ function App() {
   }, []);
 
   const filteredTargets = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return targets.filter((item) => {
-      if (kindFilter !== "all" && item.kind !== kindFilter) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        item.fqdn.toLowerCase().includes(q) ||
-        item.memo.toLowerCase().includes(q) ||
-        TARGET_KIND_LABELS[item.kind].toLowerCase().includes(q)
-      );
-    });
+    return filterTargetEntries(targets, searchQuery, kindFilter);
   }, [targets, searchQuery, kindFilter]);
-
-  const selectedTarget = useMemo(() => {
-    return (
-      filteredTargets.find((t) => t.id === selectedId) ??
-      targets.find((t) => t.id === selectedId) ??
-      filteredTargets[0] ??
-      null
-    );
-  }, [filteredTargets, targets, selectedId]);
 
   const listDisplayById = useMemo(() => {
     const nowMs = Date.now();
@@ -366,9 +510,74 @@ function App() {
     );
   }, [targets, settings]);
 
+  const filteredRows = useMemo<TargetListRow[]>(() => {
+    return filteredTargets.map((entry) => ({
+      entry,
+      display:
+        listDisplayById.get(entry.id) ??
+        resolveTargetListDisplay(entry, settings),
+    }));
+  }, [filteredTargets, listDisplayById, settings]);
+
+  const sortedRows = useMemo(() => {
+    if (settings.groupByIssuer) {
+      return [];
+    }
+    return sortTargetRows(
+      filteredRows,
+      settings.listSortKey,
+      settings.listSortDirection
+    );
+  }, [
+    filteredRows,
+    settings.groupByIssuer,
+    settings.listSortKey,
+    settings.listSortDirection,
+  ]);
+
+  const issuerGroups = useMemo(() => {
+    if (!settings.groupByIssuer) {
+      return [];
+    }
+    return groupTargetRowsByIssuer(
+      filteredRows,
+      settings.listSortKey,
+      settings.listSortDirection
+    );
+  }, [
+    filteredRows,
+    settings.groupByIssuer,
+    settings.listSortKey,
+    settings.listSortDirection,
+  ]);
+
+  const firstVisibleTarget = useMemo(() => {
+    if (settings.groupByIssuer) {
+      return issuerGroups[0]?.rows[0]?.entry ?? null;
+    }
+    return sortedRows[0]?.entry ?? null;
+  }, [settings.groupByIssuer, issuerGroups, sortedRows]);
+
+  const selectedTarget = useMemo(() => {
+    return (
+      filteredTargets.find((t) => t.id === selectedId) ??
+      targets.find((t) => t.id === selectedId) ??
+      firstVisibleTarget
+    );
+  }, [filteredTargets, targets, selectedId, firstVisibleTarget]);
+
   const selectedListDisplay = selectedTarget
     ? listDisplayById.get(selectedTarget.id) ?? null
     : null;
+
+  const selectedSnapshotDiff = useMemo(
+    () =>
+      computeSnapshotDiff(
+        selectedTarget?.latestSnapshot,
+        selectedTarget?.previousSnapshot
+      ),
+    [selectedTarget]
+  );
 
   const summary = useMemo(() => {
     let ok = 0;
@@ -638,6 +847,100 @@ function App() {
     }
   };
 
+  const renderTargetRow = ({ entry, display }: TargetListRow) => {
+    const isSelected = selectedTarget?.id === entry.id;
+    return (
+      <tr
+        key={entry.id}
+        className={isSelected ? "selected-row" : undefined}
+        onClick={() => setSelectedId(entry.id)}
+      >
+        <td>
+          <div className="status-cell-stack">
+            <PrimaryStatusChip
+              tone={display.primaryStatusTone}
+              label={display.primaryStatusLabel}
+            />
+            {display.earlyExpiryWarning && (
+              <span
+                className="ct-chip ct-chip-warn"
+                title={
+                  display.earliestValidNotAfter
+                    ? `代表候補より先に切れる有効な発行記録があります（最短: ${formatDateShort(
+                        display.earliestValidNotAfter
+                      )}）`
+                    : "代表候補より先に切れる有効な発行記録があります"
+                }
+              >
+                早期期限切れ注意
+              </span>
+            )}
+          </div>
+        </td>
+        <td className="mono">
+          {entry.fqdn}
+          <span className="port-suffix">:{entry.port}</span>
+        </td>
+        <td>
+          <span className={`kind-tag kind-${entry.kind}`}>
+            {TARGET_KIND_LABELS[entry.kind]}
+          </span>
+        </td>
+        <td className="mono">
+          <div className="metric-cell-stack">
+            <span>{formatDaysRemaining(display.daysRemaining)}</span>
+            {display.isCtPrimary && (
+              <span className="ct-source-tag">CT代表</span>
+            )}
+          </div>
+        </td>
+        <td className="mono">
+          <div className="metric-cell-stack">
+            <span>{formatDateShort(display.notAfter)}</span>
+            {display.earlyExpiryWarning && display.earliestValidNotAfter && (
+              <span className="ct-early-date-note">
+                最短 {formatDateShort(display.earliestValidNotAfter)}
+              </span>
+            )}
+          </div>
+        </td>
+        <td>
+          <CtColumnCell badge={display.ctBadge} />
+        </td>
+        <td className="memo-cell" title={entry.memo}>
+          {entry.memo || "—"}
+        </td>
+        <td
+          className="row-actions-cell"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              setEditingTarget(entry);
+              setTargetModalOpen(true);
+            }}
+            disabled={isBusy}
+          >
+            編集
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-danger-outline"
+            onClick={() => {
+              setDeleteError(null);
+              setDeletingTarget(entry);
+            }}
+            disabled={isBusy}
+          >
+            削除
+          </button>
+        </td>
+      </tr>
+    );
+  };
+
   return (
     <div className="app-shell">
       {/* ヘッダ帯（藍紺 #2B304B / ブランド印に柿色 #CF4B21） */}
@@ -743,6 +1046,21 @@ function App() {
             <option value="cloudflare">Cloudflare配下</option>
             <option value="internal">内部</option>
           </select>
+          <label
+            className={
+              settings.groupByIssuer
+                ? "toolbar-toggle toolbar-toggle-active"
+                : "toolbar-toggle"
+            }
+            title="主表示の証明書の発行者ごとにグループ化して表示します"
+          >
+            <input
+              type="checkbox"
+              checked={settings.groupByIssuer}
+              onChange={(e) => handleToggleGroupByIssuer(e.target.checked)}
+            />
+            <span>発行者でグループ化</span>
+          </label>
         </div>
       </div>
 
@@ -857,18 +1175,48 @@ function App() {
             <table className="target-table">
               <thead>
                 <tr>
-                  <th>状態</th>
-                  <th>FQDN : ポート</th>
-                  <th>種別</th>
-                  <th>残り日数</th>
-                  <th>有効期限</th>
+                  <SortableColumnHeader
+                    label="状態"
+                    sortKey="status"
+                    activeKey={settings.listSortKey}
+                    direction={settings.listSortDirection}
+                    onSort={handleSortHeaderClick}
+                  />
+                  <SortableColumnHeader
+                    label="FQDN : ポート"
+                    sortKey="fqdn"
+                    activeKey={settings.listSortKey}
+                    direction={settings.listSortDirection}
+                    onSort={handleSortHeaderClick}
+                  />
+                  <SortableColumnHeader
+                    label="種別"
+                    sortKey="kind"
+                    activeKey={settings.listSortKey}
+                    direction={settings.listSortDirection}
+                    onSort={handleSortHeaderClick}
+                  />
+                  <SortableColumnHeader
+                    label="残り日数"
+                    sortKey="days_remaining"
+                    activeKey={settings.listSortKey}
+                    direction={settings.listSortDirection}
+                    onSort={handleSortHeaderClick}
+                  />
+                  <SortableColumnHeader
+                    label="有効期限"
+                    sortKey="not_after"
+                    activeKey={settings.listSortKey}
+                    direction={settings.listSortDirection}
+                    onSort={handleSortHeaderClick}
+                  />
                   <th>CT照合</th>
                   <th>メモ</th>
                   <th className="col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredTargets.length === 0 ? (
+                {filteredRows.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="empty-cell">
                       {targets.length === 0
@@ -876,109 +1224,49 @@ function App() {
                         : "検索・フィルタ条件に一致する FQDN がありません。"}
                     </td>
                   </tr>
-                ) : (
-                  filteredTargets.map((entry) => {
-                    const display =
-                      listDisplayById.get(entry.id) ??
-                      resolveTargetListDisplay(entry, settings);
-                    const isSelected = selectedTarget?.id === entry.id;
+                ) : settings.groupByIssuer ? (
+                  issuerGroups.map((group) => {
+                    const isCollapsed = collapsedIssuerGroups.has(group.key);
                     return (
-                      <tr
-                        key={entry.id}
-                        className={isSelected ? "selected-row" : undefined}
-                        onClick={() => setSelectedId(entry.id)}
-                      >
-                        <td>
-                          <div className="status-cell-stack">
-                            <PrimaryStatusChip
-                              tone={display.primaryStatusTone}
-                              label={display.primaryStatusLabel}
-                            />
-                            {display.earlyExpiryWarning && (
+                      <Fragment key={group.key}>
+                        <tr className="issuer-group-row">
+                          <td colSpan={8} className="issuer-group-cell">
+                            <button
+                              type="button"
+                              className="issuer-group-toggle"
+                              aria-expanded={!isCollapsed}
+                              onClick={() =>
+                                handleToggleIssuerGroupCollapse(group.key)
+                              }
+                            >
                               <span
-                                className="ct-chip ct-chip-warn"
-                                title={
-                                  display.earliestValidNotAfter
-                                    ? `代表候補より先に切れる有効な発行記録があります（最短: ${formatDateShort(
-                                        display.earliestValidNotAfter
-                                      )}）`
-                                    : "代表候補より先に切れる有効な発行記録があります"
-                                }
+                                className="issuer-group-chevron"
+                                aria-hidden="true"
                               >
-                                早期期限切れ注意
+                                {isCollapsed ? "▸" : "▾"}
                               </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="mono">
-                          {entry.fqdn}
-                          <span className="port-suffix">:{entry.port}</span>
-                        </td>
-                        <td>
-                          <span className={`kind-tag kind-${entry.kind}`}>
-                            {TARGET_KIND_LABELS[entry.kind]}
-                          </span>
-                        </td>
-                        <td className="mono">
-                          <div className="metric-cell-stack">
-                            <span>
-                              {formatDaysRemaining(display.daysRemaining)}
-                            </span>
-                            {display.isCtPrimary && (
-                              <span className="ct-source-tag">CT代表</span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="mono">
-                          <div className="metric-cell-stack">
-                            <span>{formatDateShort(display.notAfter)}</span>
-                            {display.earlyExpiryWarning &&
-                              display.earliestValidNotAfter && (
-                                <span className="ct-early-date-note">
-                                  最短{" "}
-                                  {formatDateShort(
-                                    display.earliestValidNotAfter
-                                  )}
-                                </span>
-                              )}
-                          </div>
-                        </td>
-                        <td>
-                          <CtColumnCell badge={display.ctBadge} />
-                        </td>
-                        <td className="memo-cell" title={entry.memo}>
-                          {entry.memo || "—"}
-                        </td>
-                        <td
-                          className="row-actions-cell"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => {
-                              setEditingTarget(entry);
-                              setTargetModalOpen(true);
-                            }}
-                            disabled={isBusy}
-                          >
-                            編集
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger-outline"
-                            onClick={() => {
-                              setDeleteError(null);
-                              setDeletingTarget(entry);
-                            }}
-                            disabled={isBusy}
-                          >
-                            削除
-                          </button>
-                        </td>
-                      </tr>
+                              <span
+                                className={
+                                  group.isUnknown
+                                    ? "issuer-group-label issuer-group-label-unknown"
+                                    : "issuer-group-label"
+                                }
+                                title={group.displayName}
+                              >
+                                {group.displayName}
+                              </span>
+                              <span className="issuer-group-count mono">
+                                {group.rows.length} 件
+                              </span>
+                            </button>
+                          </td>
+                        </tr>
+                        {!isCollapsed && group.rows.map(renderTargetRow)}
+                      </Fragment>
                     );
                   })
+                ) : (
+                  sortedRows.map(renderTargetRow)
                 )}
               </tbody>
             </table>
@@ -1076,9 +1364,14 @@ function App() {
                     </dd>
                     <dt>状態</dt>
                     <dd>
-                      <StatusChip
-                        status={selectedTarget.latestSnapshot.status}
-                      />
+                      <div className="detail-value-with-diff">
+                        <StatusChip
+                          status={selectedTarget.latestSnapshot.status}
+                        />
+                        {selectedSnapshotDiff.status && (
+                          <ChangedFromPreviousBadge />
+                        )}
+                      </div>
                     </dd>
                     <dt>Subject</dt>
                     <dd className="mono">
@@ -1086,13 +1379,31 @@ function App() {
                     </dd>
                     <dt>Issuer</dt>
                     <dd className="mono">
-                      {selectedTarget.latestSnapshot.issuer ?? "—"}
+                      <div className="detail-value-with-diff">
+                        <span>
+                          {selectedTarget.latestSnapshot.issuer ?? "—"}
+                        </span>
+                        {selectedSnapshotDiff.issuer && (
+                          <ChangedFromPreviousBadge />
+                        )}
+                      </div>
                     </dd>
                     <dt>有効期間</dt>
                     <dd className="mono">
-                      {formatDateShort(selectedTarget.latestSnapshot.notBefore)}{" "}
-                      〜{" "}
-                      {formatDateShort(selectedTarget.latestSnapshot.notAfter)}
+                      <div className="detail-value-with-diff">
+                        <span>
+                          {formatDateShort(
+                            selectedTarget.latestSnapshot.notBefore
+                          )}{" "}
+                          〜{" "}
+                          {formatDateShort(
+                            selectedTarget.latestSnapshot.notAfter
+                          )}
+                        </span>
+                        {selectedSnapshotDiff.notAfter && (
+                          <ChangedFromPreviousBadge />
+                        )}
+                      </div>
                     </dd>
                     <dt>残り日数</dt>
                     <dd className="mono">
@@ -1102,7 +1413,14 @@ function App() {
                     </dd>
                     <dt>シリアル番号</dt>
                     <dd className="mono">
-                      {selectedTarget.latestSnapshot.serialNumber ?? "—"}
+                      <div className="detail-value-with-diff">
+                        <span>
+                          {selectedTarget.latestSnapshot.serialNumber ?? "—"}
+                        </span>
+                        {selectedSnapshotDiff.serialNumber && (
+                          <ChangedFromPreviousBadge />
+                        )}
+                      </div>
                     </dd>
                     <dt>SAN</dt>
                     <dd className="mono">
@@ -1221,7 +1539,7 @@ function App() {
         open={targetModalOpen}
         editingTarget={editingTarget}
         settings={settings}
-        onSettingsUpdated={setSettings}
+        onSettingsUpdated={applySettings}
         onSave={handleSaveTarget}
         onClose={() => {
           setTargetModalOpen(false);
@@ -1256,7 +1574,7 @@ function App() {
         settings={settings}
         dataDir={dataDir}
         onSettingsSaved={(updated) => {
-          setSettings(updated);
+          applySettings(updated);
           setNoticeMessage("設定を保存しました。");
         }}
         onClose={() => setSettingsOpen(false)}

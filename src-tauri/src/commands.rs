@@ -19,9 +19,9 @@ use crate::store::models::{
 };
 use crate::store::{
     AppSettings, AppStore, CertSnapshot, CheckResultsSnapshot, CheckStatus, CorruptBackupInfo,
-    CtConsentByKind, CtStaleCacheFallback, ManualProxySettings, PublicAppSettings,
-    PublicManualProxySettings, SaveResultsRequest, TargetEntry, TargetKind, TargetResultUpdate,
-    TargetsStore,
+    CtConsentByKind, CtStaleCacheFallback, ListSortKey, ManualProxySettings, PublicAppSettings,
+    PublicManualProxySettings, SaveResultsRequest, SortDirection, TargetEntry, TargetKind,
+    TargetResultUpdate, TargetsStore,
 };
 use crate::targets::{
     normalize_target_input, normalize_target_key, parse_bulk_targets, parse_bulk_targets_bytes,
@@ -151,6 +151,15 @@ pub struct SaveSettingsRequest {
     /// 種別単位の CT 初回同意記録（省略時は既存設定を維持）。
     #[serde(default)]
     pub ct_consent_by_kind: Option<CtConsentByKind>,
+    /// 一覧のソート対象列（省略時は既存設定を維持）。
+    #[serde(default)]
+    pub list_sort_key: Option<ListSortKey>,
+    /// 一覧のソート順（省略時は既存設定を維持）。
+    #[serde(default)]
+    pub list_sort_direction: Option<SortDirection>,
+    /// 一覧の発行者グルーピング表示（省略時は既存設定を維持）。
+    #[serde(default)]
+    pub group_by_issuer: Option<bool>,
 }
 
 impl Default for SaveSettingsRequest {
@@ -164,6 +173,9 @@ impl Default for SaveSettingsRequest {
             max_concurrency: None,
             ct_master_enabled: None,
             ct_consent_by_kind: None,
+            list_sort_key: None,
+            list_sort_direction: None,
+            group_by_issuer: None,
         }
     }
 }
@@ -638,6 +650,13 @@ pub fn save_settings_with(
         ct_consent_by_kind: request
             .ct_consent_by_kind
             .unwrap_or(existing.data.ct_consent_by_kind),
+        list_sort_key: request.list_sort_key.unwrap_or(existing.data.list_sort_key),
+        list_sort_direction: request
+            .list_sort_direction
+            .unwrap_or(existing.data.list_sort_direction),
+        group_by_issuer: request
+            .group_by_issuer
+            .unwrap_or(existing.data.group_by_issuer),
     };
 
     app_store
@@ -1939,6 +1958,9 @@ mod tests {
                 timeout_secs: Some(15),
                 max_concurrency: Some(6),
                 ct_master_enabled: Some(true),
+                list_sort_key: Some(ListSortKey::Fqdn),
+                list_sort_direction: Some(SortDirection::Desc),
+                group_by_issuer: Some(true),
                 ..Default::default()
             },
         )
@@ -1948,6 +1970,9 @@ mod tests {
         assert!(saved.ct_master_enabled);
         assert!(!saved.ct_consent_by_kind.internal);
         assert!(saved.proxy_password_configured);
+        assert_eq!(saved.list_sort_key, ListSortKey::Fqdn);
+        assert_eq!(saved.list_sort_direction, SortDirection::Desc);
+        assert!(saved.group_by_issuer);
 
         // プロキシを「使わない」にして保存しても資格情報は自動削除されない
         let proxy_off = save_settings_with(
@@ -1971,6 +1996,9 @@ mod tests {
         assert_eq!(proxy_off.timeout_secs, 15);
         assert_eq!(proxy_off.max_concurrency, 6);
         assert!(proxy_off.ct_master_enabled);
+        assert_eq!(proxy_off.list_sort_key, ListSortKey::Fqdn);
+        assert_eq!(proxy_off.list_sort_direction, SortDirection::Desc);
+        assert!(proxy_off.group_by_issuer);
 
         // 専用コマンドでパスワードを削除
         let deleted =
