@@ -73,6 +73,8 @@ pub struct RunnerConfig {
     pub proxy_env: ProxyEnv,
     /// テスト・カスタム検証用の信頼アンカー上書き（`None` の場合は既定の WebPKI ルート）。
     pub custom_trust_anchors: Option<Arc<Vec<TrustAnchor<'static>>>>,
+    /// テスト用の接続先ホスト上書き（`None` の場合は各対象の `fqdn` へ接続）。
+    pub connect_host_override: Option<String>,
 }
 
 impl Default for RunnerConfig {
@@ -85,6 +87,7 @@ impl Default for RunnerConfig {
             settings: AppSettings::default(),
             proxy_env: ProxyEnv::from_system(),
             custom_trust_anchors: None,
+            connect_host_override: None,
         }
     }
 }
@@ -430,6 +433,7 @@ impl CheckRunner {
         let connect_host = spec
             .connect_host_override
             .as_deref()
+            .or(self.config.connect_host_override.as_deref())
             .unwrap_or(spec.fqdn.as_str());
 
         let proxy = match resolve_proxy_from_settings(

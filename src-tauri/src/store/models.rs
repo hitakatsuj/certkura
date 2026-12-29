@@ -1,5 +1,6 @@
 //! FQDN 一覧・スナップショット・アプリ設定のデータモデル定義。
 
+use crate::ct::CtLookupResult;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -68,6 +69,16 @@ pub enum CheckStatus {
     DirectUnreachable,
 }
 
+/// 既存キャッシュがある状態で CT 再照合が失敗した際に併せて保持する旧キャッシュ情報（有効・期限切れを問わない）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CtStaleCacheFallback {
+    /// 旧キャッシュの取得時刻（RFC 3339 UTC）。
+    pub fetched_at: String,
+    /// 旧キャッシュの生候補から再抽出した候補・発行者グループ・代表値等。
+    pub result: CtLookupResult,
+}
+
 /// 1 回分の証明書チェックスナップショット。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +118,12 @@ pub struct CertSnapshot {
     /// CT 照合結果サマリ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ct_status: Option<String>,
+    /// CT 照合の詳細結果（候補・発行者グループ・代表値・3 状態・キャッシュメタデータ等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_result: Option<CtLookupResult>,
+    /// 既存キャッシュがある状態で再照合失敗した場合の旧キャッシュ情報（有効・期限切れを問わない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ct_stale_cache_fallback: Option<CtStaleCacheFallback>,
     /// エラー時の詳細メッセージ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,

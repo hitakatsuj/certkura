@@ -14,6 +14,7 @@ import {
   type CheckStatus,
   type CorruptBackupInfo,
   type ProxyPasswordMigrationStatus,
+  type RefreshTargetCtResponse,
   type TargetEntry,
   type TargetKind,
   type TargetsLoadResponse,
@@ -23,6 +24,17 @@ import { TargetModal, type TargetFormPayload } from "./components/TargetModal";
 import { DeleteTargetModal } from "./components/DeleteTargetModal";
 import { BulkImportModal } from "./components/BulkImportModal";
 import { SettingsModal } from "./components/SettingsModal";
+import {
+  CtDetailSection,
+  type CtRefreshFeedback,
+} from "./components/CtDetailSection";
+import {
+  formatMonthDay,
+  isCtEligible,
+  resolveTargetListDisplay,
+  type CtColumnBadge,
+  type ListPrimaryStatusTone,
+} from "./utils/ctDisplay";
 import "./App.css";
 
 function getEntryStatus(entry: TargetEntry): CheckStatus {
@@ -66,6 +78,99 @@ function StatusChip({ status }: { status: CheckStatus }) {
   );
 }
 
+function PrimaryStatusChip({
+  tone,
+  label,
+}: {
+  tone: ListPrimaryStatusTone;
+  label: string;
+}) {
+  const cls =
+    tone === "neutral_ct"
+      ? "status-chip status-neutral-ct"
+      : `status-chip status-${tone}`;
+  return (
+    <span className={cls}>
+      {tone === "ok" && <span className="status-dot-ok" aria-hidden="true" />}
+      <span>{label}</span>
+    </span>
+  );
+}
+
+function CtColumnCell({ badge }: { badge: CtColumnBadge }) {
+  if (badge.kind === "not_applicable") {
+    return (
+      <span className="muted-dash" title="通常種別は CT 照合対象外">
+        —
+      </span>
+    );
+  }
+  if (badge.kind === "not_checked") {
+    return (
+      <span
+        className="ct-cell-stack"
+        title={`CT未照合（${badge.reason}）`}
+      >
+        <span className="ct-chip ct-chip-neutral">CT未照合</span>
+        <span className="ct-sub-note">{badge.reason}</span>
+      </span>
+    );
+  }
+  if (badge.kind === "failed") {
+    return (
+      <span
+        className="ct-cell-stack"
+        title={
+          badge.hasStaleFallback
+            ? `${badge.fullMessage}（詳細ペインに旧キャッシュの参考情報あり）`
+            : badge.fullMessage
+        }
+      >
+        <span className="ct-chip ct-chip-danger">照合失敗</span>
+        <span className="ct-sub-note ct-sub-note-danger">{badge.summary}</span>
+      </span>
+    );
+  }
+  if (badge.kind === "no_records") {
+    return <span className="ct-chip ct-chip-neutral">記録なし（不明）</span>;
+  }
+  if (badge.kind === "no_valid_records") {
+    return (
+      <span className="ct-chip ct-chip-neutral">
+        有効な発行記録なし（不明）
+      </span>
+    );
+  }
+  if (badge.subtle) {
+    const title =
+      badge.fromCache && badge.cacheFetchedAt
+        ? `CT照合済み（${formatMonthDay(badge.cacheFetchedAt)}時点のキャッシュ・詳細ペインで候補確認）`
+        : "CT照合済み（詳細ペインで候補確認）";
+    return (
+      <span className="ct-subtle-mark" title={title}>
+        CT照合済
+      </span>
+    );
+  }
+  const title =
+    badge.fromCache && badge.cacheFetchedAt
+      ? `CT照合: ${formatMonthDay(badge.cacheFetchedAt)}時点のキャッシュ`
+      : "CT照合済み";
+  return (
+    <span className="ct-cell-stack" title={title}>
+      <span className="ct-chip ct-chip-ok">
+        <span className="status-dot-ok" aria-hidden="true" />
+        <span>CT照合済</span>
+      </span>
+      {badge.fromCache && badge.cacheFetchedAt && (
+        <span className="ct-sub-note">
+          {formatMonthDay(badge.cacheFetchedAt)}キャッシュ
+        </span>
+      )}
+    </span>
+  );
+}
+
 function App() {
   const [targets, setTargets] = useState<TargetEntry[]>([]);
   const [schemaVersion, setSchemaVersion] = useState<number>(1);
@@ -103,9 +208,20 @@ function App() {
   const [runProgress, setRunProgress] = useState<{
     completed: number;
     total: number;
+    ctCompleted: number;
+    ctTotal: number;
   } | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
   const cancelledRunIdRef = useRef<string | null>(null);
+
+  // 単体 CT 再照合状態（二重実行防止・ガード拒否理由表示）
+  const [refreshingCtTargetId, setRefreshingCtTargetId] = useState<
+    string | null
+  >(null);
+  const refreshingCtRef = useRef<boolean>(false);
+  const [ctRefreshFeedback, setCtRefreshFeedback] =
+    useState<CtRefreshFeedback | null>(null);
+  const isBusy = isRunning || refreshingCtTargetId !== null;
 
   const applyTargetsStore = useCallback((store: TargetsStore) => {
     setSchemaVersion(store.schemaVersion);
@@ -181,10 +297,12 @@ function App() {
         return;
       }
 
-      setRunProgress({
+      setRunProgress((prev) => ({
         completed: payload.completed,
         total: payload.total,
-      });
+        ctCompleted: payload.ctCompleted ?? prev?.ctCompleted ?? 0,
+        ctTotal: payload.ctTotal ?? prev?.ctTotal ?? 0,
+      }));
 
       const incomingSnapshot = payload.snapshot;
       setTargets((prev) =>
@@ -238,29 +356,40 @@ function App() {
     );
   }, [filteredTargets, targets, selectedId]);
 
+  const listDisplayById = useMemo(() => {
+    const nowMs = Date.now();
+    return new Map(
+      targets.map((entry) => [
+        entry.id,
+        resolveTargetListDisplay(entry, settings, nowMs),
+      ])
+    );
+  }, [targets, settings]);
+
+  const selectedListDisplay = selectedTarget
+    ? listDisplayById.get(selectedTarget.id) ?? null
+    : null;
+
   const summary = useMemo(() => {
     let ok = 0;
     let warning = 0;
     let danger = 0;
     let neutral = 0;
     for (const item of targets) {
-      const status = getEntryStatus(item);
-      if (status === "ok") {
+      const display = listDisplayById.get(item.id);
+      const bucket = display?.summaryBucket ?? "neutral";
+      if (bucket === "ok") {
         ok += 1;
-      } else if (status === "warning") {
+      } else if (bucket === "warning") {
         warning += 1;
-      } else if (
-        status === "critical" ||
-        status === "expired" ||
-        status === "error"
-      ) {
+      } else if (bucket === "danger") {
         danger += 1;
       } else {
         neutral += 1;
       }
     }
     return { total: targets.length, ok, warning, danger, neutral };
-  }, [targets]);
+  }, [targets, listDisplayById]);
 
   // 対象の追加・編集保存
   const handleSaveTarget = async (
@@ -315,7 +444,7 @@ function App() {
 
   // 対象の削除確定
   const handleConfirmDelete = async () => {
-    if (!deletingTarget || isRunning) return;
+    if (!deletingTarget || isBusy) return;
     setDeletingBusy(true);
     setDeleteError(null);
     try {
@@ -342,23 +471,40 @@ function App() {
 
   // チェック実行（全件または選択対象）
   const handleStartCheckRun = async (targetIds?: string[]) => {
-    if (isRunning) return;
-    const count = targetIds ? targetIds.length : targets.length;
+    if (isBusy) return;
+    const selectedList = targetIds
+      ? targets.filter((t) => targetIds.includes(t.id))
+      : targets;
+    const count = selectedList.length;
     if (count === 0) {
       setNoticeMessage("確認対象が登録されていません。");
       return;
     }
 
+    const initialCtTotal = selectedList.filter((t) =>
+      isCtEligible(t, settings)
+    ).length;
+
     const runId = generateId("run");
     activeRunIdRef.current = runId;
     cancelledRunIdRef.current = null;
+    setCtRefreshFeedback(null);
     setIsRunning(true);
     setIsCancelling(false);
-    setRunProgress({ completed: 0, total: count });
+    setRunProgress({
+      completed: 0,
+      total: count,
+      ctCompleted: 0,
+      ctTotal: initialCtTotal,
+    });
     setNoticeMessage(
       targetIds
-        ? `選択対象（${count} 件）の確認を実行しています...`
-        : `全対象（${count} 件）の確認を実行しています...`
+        ? `選択対象（${count} 件${
+            initialCtTotal > 0 ? `・うち CT ${initialCtTotal} 件` : ""
+          }）の確認を実行しています...`
+        : `全対象（${count} 件${
+            initialCtTotal > 0 ? `・うち CT ${initialCtTotal} 件` : ""
+          }）の確認を実行しています...`
     );
 
     try {
@@ -425,6 +571,73 @@ function App() {
     }
   };
 
+  // 単体 CT 再照合（詳細ペイン「CTを再照合」ボタン）
+  const handleRefreshTargetCt = async (target: TargetEntry) => {
+    if (isRunning || refreshingCtRef.current) return;
+    refreshingCtRef.current = true;
+    setRefreshingCtTargetId(target.id);
+    setCtRefreshFeedback(null);
+    setNoticeMessage(`${target.fqdn} の CT 再照合を実行しています...`);
+
+    try {
+      const response = await invoke<RefreshTargetCtResponse>(
+        "refresh_target_ct",
+        {
+          request: {
+            targetId: target.id,
+          },
+        }
+      );
+
+      if (!response.eligible) {
+        const reason =
+          response.deniedMessage ??
+          "二重ガード条件を満たしていないため CT 照合を実行できませんでした。";
+        setCtRefreshFeedback({
+          targetId: target.id,
+          kind: "denied",
+          message: reason,
+        });
+        setNoticeMessage(`CT再照合をスキップしました: ${reason}`);
+        return;
+      }
+
+      if (response.updatedSnapshot) {
+        const updatedSnapshot = response.updatedSnapshot;
+        setTargets((prev) =>
+          prev.map((entry) =>
+            entry.id === response.targetId
+              ? { ...entry, latestSnapshot: updatedSnapshot }
+              : entry
+          )
+        );
+      }
+
+      if (response.ctResult.status === "failed") {
+        setNoticeMessage(
+          `${target.fqdn} の CT 再照合に失敗しました${
+            response.staleCacheFallback
+              ? "（旧キャッシュの参考情報を併記しています）"
+              : ""
+          }。`
+        );
+      } else {
+        setNoticeMessage(`${target.fqdn} の CT 再照合が完了しました。`);
+      }
+    } catch (err: unknown) {
+      const msg = String(err);
+      setCtRefreshFeedback({
+        targetId: target.id,
+        kind: "error",
+        message: `CT 再照合エラー: ${msg}`,
+      });
+      setNoticeMessage(`CT 再照合エラー: ${msg}`);
+    } finally {
+      refreshingCtRef.current = false;
+      setRefreshingCtTargetId(null);
+    }
+  };
+
   return (
     <div className="app-shell">
       {/* ヘッダ帯（藍紺 #2B304B / ブランド印に柿色 #CF4B21） */}
@@ -439,8 +652,10 @@ function App() {
           {isRunning && runProgress && (
             <div className="header-progress" role="status" aria-live="polite">
               <span>
-                {isCancelling ? "中止中" : "確認中"}: {runProgress.completed} /{" "}
-                {runProgress.total} 件
+                {isCancelling ? "中止中" : "確認中"}:{" "}
+                {runProgress.ctTotal > 0
+                  ? `TLS ${runProgress.completed} / ${runProgress.total} 件・CT ${runProgress.ctCompleted} / ${runProgress.ctTotal} 件`
+                  : `${runProgress.completed} / ${runProgress.total} 件`}
               </span>
             </div>
           )}
@@ -448,7 +663,7 @@ function App() {
             type="button"
             className="btn btn-header"
             onClick={() => setSettingsOpen(true)}
-            disabled={isRunning}
+            disabled={isBusy}
           >
             設定
           </button>
@@ -462,7 +677,7 @@ function App() {
             type="button"
             className="btn btn-primary"
             onClick={() => handleStartCheckRun()}
-            disabled={isRunning || targets.length === 0}
+            disabled={isBusy || targets.length === 0}
           >
             確認実行
           </button>
@@ -472,7 +687,7 @@ function App() {
             onClick={() =>
               selectedTarget && handleStartCheckRun([selectedTarget.id])
             }
-            disabled={isRunning || !selectedTarget}
+            disabled={isBusy || !selectedTarget}
           >
             選択対象を確認
           </button>
@@ -494,7 +709,7 @@ function App() {
               setEditingTarget(null);
               setTargetModalOpen(true);
             }}
-            disabled={isRunning}
+            disabled={isBusy}
           >
             対象を追加
           </button>
@@ -502,7 +717,7 @@ function App() {
             type="button"
             className="btn"
             onClick={() => setBulkImportOpen(true)}
-            disabled={isRunning}
+            disabled={isBusy}
           >
             一括取り込み
           </button>
@@ -575,29 +790,60 @@ function App() {
         <div className="summary-right">
           {isRunning && runProgress && (
             <div className="progress-inline">
-              <div
-                className="progress-track"
-                role="progressbar"
-                aria-valuenow={runProgress.completed}
-                aria-valuemin={0}
-                aria-valuemax={runProgress.total}
-              >
+              <div className="progress-group">
+                {runProgress.ctTotal > 0 && (
+                  <span className="progress-label">TLS</span>
+                )}
                 <div
-                  className="progress-fill"
-                  style={{
-                    width: `${
-                      runProgress.total > 0
-                        ? Math.round(
-                            (runProgress.completed / runProgress.total) * 100
-                          )
-                        : 0
-                    }%`,
-                  }}
-                />
+                  className="progress-track"
+                  role="progressbar"
+                  aria-label="TLS確認進捗"
+                  aria-valuenow={runProgress.completed}
+                  aria-valuemin={0}
+                  aria-valuemax={runProgress.total}
+                >
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width: `${
+                        runProgress.total > 0
+                          ? Math.round(
+                              (runProgress.completed / runProgress.total) * 100
+                            )
+                          : 0
+                      }%`,
+                    }}
+                  />
+                </div>
+                <span className="progress-count mono">
+                  {runProgress.completed}/{runProgress.total}
+                </span>
               </div>
-              <span className="progress-count mono">
-                {runProgress.completed}/{runProgress.total}
-              </span>
+              {runProgress.ctTotal > 0 && (
+                <div className="progress-group">
+                  <span className="progress-label">CT</span>
+                  <div
+                    className="progress-track progress-track-ct"
+                    role="progressbar"
+                    aria-label="CT照合進捗"
+                    aria-valuenow={runProgress.ctCompleted}
+                    aria-valuemin={0}
+                    aria-valuemax={runProgress.ctTotal}
+                  >
+                    <div
+                      className="progress-fill progress-fill-ct"
+                      style={{
+                        width: `${Math.round(
+                          (runProgress.ctCompleted / runProgress.ctTotal) * 100
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <span className="progress-count mono">
+                    {runProgress.ctCompleted}/{runProgress.ctTotal}
+                  </span>
+                </div>
+              )}
             </div>
           )}
           <div className="notice-text">{noticeMessage}</div>
@@ -632,7 +878,9 @@ function App() {
                   </tr>
                 ) : (
                   filteredTargets.map((entry) => {
-                    const status = getEntryStatus(entry);
+                    const display =
+                      listDisplayById.get(entry.id) ??
+                      resolveTargetListDisplay(entry, settings);
                     const isSelected = selectedTarget?.id === entry.id;
                     return (
                       <tr
@@ -641,7 +889,26 @@ function App() {
                         onClick={() => setSelectedId(entry.id)}
                       >
                         <td>
-                          <StatusChip status={status} />
+                          <div className="status-cell-stack">
+                            <PrimaryStatusChip
+                              tone={display.primaryStatusTone}
+                              label={display.primaryStatusLabel}
+                            />
+                            {display.earlyExpiryWarning && (
+                              <span
+                                className="ct-chip ct-chip-warn"
+                                title={
+                                  display.earliestValidNotAfter
+                                    ? `代表候補より先に切れる有効な発行記録があります（最短: ${formatDateShort(
+                                        display.earliestValidNotAfter
+                                      )}）`
+                                    : "代表候補より先に切れる有効な発行記録があります"
+                                }
+                              >
+                                早期期限切れ注意
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="mono">
                           {entry.fqdn}
@@ -653,19 +920,31 @@ function App() {
                           </span>
                         </td>
                         <td className="mono">
-                          {formatDaysRemaining(
-                            entry.latestSnapshot?.daysRemaining
-                          )}
+                          <div className="metric-cell-stack">
+                            <span>
+                              {formatDaysRemaining(display.daysRemaining)}
+                            </span>
+                            {display.isCtPrimary && (
+                              <span className="ct-source-tag">CT代表</span>
+                            )}
+                          </div>
                         </td>
                         <td className="mono">
-                          {formatDateShort(entry.latestSnapshot?.notAfter)}
+                          <div className="metric-cell-stack">
+                            <span>{formatDateShort(display.notAfter)}</span>
+                            {display.earlyExpiryWarning &&
+                              display.earliestValidNotAfter && (
+                                <span className="ct-early-date-note">
+                                  最短{" "}
+                                  {formatDateShort(
+                                    display.earliestValidNotAfter
+                                  )}
+                                </span>
+                              )}
+                          </div>
                         </td>
                         <td>
-                          {entry.kind === "standard"
-                            ? "—"
-                            : entry.ctOptIn
-                            ? "ON"
-                            : "OFF"}
+                          <CtColumnCell badge={display.ctBadge} />
                         </td>
                         <td className="memo-cell" title={entry.memo}>
                           {entry.memo || "—"}
@@ -681,7 +960,7 @@ function App() {
                               setEditingTarget(entry);
                               setTargetModalOpen(true);
                             }}
-                            disabled={isRunning}
+                            disabled={isBusy}
                           >
                             編集
                           </button>
@@ -692,7 +971,7 @@ function App() {
                               setDeleteError(null);
                               setDeletingTarget(entry);
                             }}
-                            disabled={isRunning}
+                            disabled={isBusy}
                           >
                             削除
                           </button>
@@ -726,7 +1005,7 @@ function App() {
                         setEditingTarget(selectedTarget);
                         setTargetModalOpen(true);
                       }}
-                      disabled={isRunning}
+                      disabled={isBusy}
                     >
                       編集
                     </button>
@@ -737,17 +1016,29 @@ function App() {
                         setDeleteError(null);
                         setDeletingTarget(selectedTarget);
                       }}
-                      disabled={isRunning}
+                      disabled={isBusy}
                     >
                       削除
                     </button>
                   </div>
                 </div>
                 <div className="detail-tags">
-                  <StatusChip status={getEntryStatus(selectedTarget)} />
+                  {selectedListDisplay ? (
+                    <PrimaryStatusChip
+                      tone={selectedListDisplay.primaryStatusTone}
+                      label={selectedListDisplay.primaryStatusLabel}
+                    />
+                  ) : (
+                    <StatusChip status={getEntryStatus(selectedTarget)} />
+                  )}
                   <span className={`kind-tag kind-${selectedTarget.kind}`}>
                     {TARGET_KIND_LABELS[selectedTarget.kind]}
                   </span>
+                  {selectedListDisplay?.earlyExpiryWarning && (
+                    <span className="ct-chip ct-chip-warn">
+                      早期期限切れ注意
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -827,10 +1118,6 @@ function App() {
                         ? "検証OK"
                         : "検証NG"}
                     </dd>
-                    <dt>CT照合</dt>
-                    <dd>
-                      {selectedTarget.latestSnapshot.ctStatus ?? "未実行"}
-                    </dd>
                     {selectedTarget.latestSnapshot.errorMessage && (
                       <>
                         <dt>詳細メッセージ</dt>
@@ -849,6 +1136,18 @@ function App() {
                   </dl>
                 )}
               </section>
+
+              <CtDetailSection
+                target={selectedTarget}
+                settings={settings}
+                isRunning={isRunning}
+                refreshingTargetId={refreshingCtTargetId}
+                refreshFeedback={ctRefreshFeedback}
+                onRefreshCt={handleRefreshTargetCt}
+                formatDateShort={formatDateShort}
+                formatDateTime={formatDateTime}
+                formatDaysRemaining={formatDaysRemaining}
+              />
 
               <section className="detail-section">
                 <h3>前回スナップショット（1世代保持）</h3>
@@ -903,7 +1202,7 @@ function App() {
         </div>
         <div className="status-item">
           <span className="status-label">CTマスター:</span>
-          <span>{settings.ctMasterEnabled ? "ON（設定保存のみ）" : "OFF"}</span>
+          <span>{settings.ctMasterEnabled ? "ON" : "OFF"}</span>
         </div>
         <div className="status-item">
           <span className="status-label">プロキシ:</span>

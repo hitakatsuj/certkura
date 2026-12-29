@@ -14,6 +14,8 @@ pub const TARGETS_FILE_NAME: &str = "targets.json";
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 /// CT キャッシュ保存ディレクトリ名。
 pub const CT_CACHE_DIR_NAME: &str = "ct_cache";
+/// CT キャッシュ保存ファイル名。
+pub const CT_CACHE_FILE_NAME: &str = "ct-cache.json";
 
 /// パス解決エラー。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +99,11 @@ impl AppPaths {
     /// CT キャッシュディレクトリ（`ct_cache`）。
     pub fn ct_cache_dir(&self) -> PathBuf {
         self.base_dir.join(CT_CACHE_DIR_NAME)
+    }
+
+    /// CT キャッシュファイル（`ct-cache.json`）。
+    pub fn ct_cache_file(&self) -> PathBuf {
+        self.base_dir.join(CT_CACHE_FILE_NAME)
     }
 
     /// 対象ファイルと同一ディレクトリに配置するアトミック書き込み用一時ファイルパスを生成する。
