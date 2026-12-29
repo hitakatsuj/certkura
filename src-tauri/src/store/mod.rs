@@ -11,9 +11,9 @@ pub mod paths;
 pub use atomic::{CorruptBackupInfo, LoadOutcome, StoreError};
 pub use models::{
     AppSettings, CertSnapshot, CheckResultsSnapshot, CheckStatus, CtConsentByKind,
-    CtStaleCacheFallback, ManualProxySettings, PublicAppSettings, PublicManualProxySettings,
-    SaveResultsRequest, TargetEntry, TargetKind, TargetResultEntry, TargetResultUpdate,
-    TargetsStore,
+    CtStaleCacheFallback, ListSortKey, ManualProxySettings, PublicAppSettings,
+    PublicManualProxySettings, SaveResultsRequest, SortDirection, TargetEntry, TargetKind,
+    TargetResultEntry, TargetResultUpdate, TargetsStore,
 };
 pub use paths::AppPaths;
 

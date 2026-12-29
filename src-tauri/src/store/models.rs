@@ -294,6 +294,34 @@ impl fmt::Debug for ManualProxySettings {
     }
 }
 
+/// 一覧のソート対象列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListSortKey {
+    /// 残り日数（既定）。
+    #[default]
+    DaysRemaining,
+    /// 有効期限。
+    NotAfter,
+    /// FQDN。
+    Fqdn,
+    /// 種別。
+    Kind,
+    /// 状態。
+    Status,
+}
+
+/// 一覧のソート順。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortDirection {
+    /// 昇順（既定）。
+    #[default]
+    Asc,
+    /// 降順。
+    Desc,
+}
+
 /// 種別単位の CT 照合初回同意記録。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -331,6 +359,15 @@ pub struct AppSettings {
     /// 種別単位の CT 初回同意記録。
     #[serde(default)]
     pub ct_consent_by_kind: CtConsentByKind,
+    /// 一覧のソート対象列（既定: 残り日数）。
+    #[serde(default)]
+    pub list_sort_key: ListSortKey,
+    /// 一覧のソート順（既定: 昇順）。
+    #[serde(default)]
+    pub list_sort_direction: SortDirection,
+    /// 一覧の発行者グルーピング表示（既定: OFF）。
+    #[serde(default)]
+    pub group_by_issuer: bool,
 }
 
 impl Default for AppSettings {
@@ -343,6 +380,9 @@ impl Default for AppSettings {
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             ct_master_enabled: false,
             ct_consent_by_kind: CtConsentByKind::default(),
+            list_sort_key: ListSortKey::default(),
+            list_sort_direction: SortDirection::default(),
+            group_by_issuer: false,
         }
     }
 }
@@ -391,6 +431,12 @@ pub struct PublicAppSettings {
     pub ct_master_enabled: bool,
     /// 種別単位の CT 初回同意記録。
     pub ct_consent_by_kind: CtConsentByKind,
+    /// 一覧のソート対象列。
+    pub list_sort_key: ListSortKey,
+    /// 一覧のソート順。
+    pub list_sort_direction: SortDirection,
+    /// 一覧の発行者グルーピング表示。
+    pub group_by_issuer: bool,
 }
 
 impl PublicAppSettings {
@@ -405,6 +451,9 @@ impl PublicAppSettings {
             max_concurrency: settings.max_concurrency,
             ct_master_enabled: settings.ct_master_enabled,
             ct_consent_by_kind: settings.ct_consent_by_kind.clone(),
+            list_sort_key: settings.list_sort_key,
+            list_sort_direction: settings.list_sort_direction,
+            group_by_issuer: settings.group_by_issuer,
         }
     }
 }
@@ -532,6 +581,9 @@ mod tests {
         assert_eq!(settings.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(settings.manual_proxy, None);
         assert_eq!(settings.ct_cache_retention_days, 7);
+        assert_eq!(settings.list_sort_key, ListSortKey::DaysRemaining);
+        assert_eq!(settings.list_sort_direction, SortDirection::Asc);
+        assert!(!settings.group_by_issuer);
 
         let proxy = ManualProxySettings {
             host: "proxy.corp.local".into(),
@@ -542,6 +594,45 @@ mod tests {
         let debug_str = format!("{proxy:?}");
         assert!(!debug_str.contains("super-secret"));
         assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn app_settings_list_ui_preferences_backward_compat_and_roundtrip() {
+        // P3 以前の settings.json（ソート・グルーピング項目なし）を既定値で読み込めること
+        let legacy_json = r#"{
+            "schemaVersion": 1,
+            "ctCacheRetentionDays": 7,
+            "timeoutSecs": 10,
+            "maxConcurrency": 10,
+            "ctMasterEnabled": false
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(legacy_json).expect("deserialize legacy settings without list prefs");
+        assert_eq!(parsed.list_sort_key, ListSortKey::DaysRemaining);
+        assert_eq!(parsed.list_sort_direction, SortDirection::Asc);
+        assert!(!parsed.group_by_issuer);
+
+        // 明示値のシリアライズ（camelCase キー + snake_case enum）とラウンドトリップ
+        let updated = AppSettings {
+            list_sort_key: ListSortKey::Status,
+            list_sort_direction: SortDirection::Desc,
+            group_by_issuer: true,
+            ..parsed
+        };
+        let serialized = serde_json::to_string(&updated).expect("serialize settings");
+        assert!(serialized.contains("\"listSortKey\":\"status\""));
+        assert!(serialized.contains("\"listSortDirection\":\"desc\""));
+        assert!(serialized.contains("\"groupByIssuer\":true"));
+
+        let roundtripped: AppSettings =
+            serde_json::from_str(&serialized).expect("roundtrip settings");
+        assert_eq!(roundtripped, updated);
+
+        let public = PublicAppSettings::from_settings(&updated, false);
+        let public_json = serde_json::to_string(&public).expect("serialize public settings");
+        assert!(public_json.contains("\"listSortKey\":\"status\""));
+        assert!(public_json.contains("\"listSortDirection\":\"desc\""));
+        assert!(public_json.contains("\"groupByIssuer\":true"));
     }
 
     #[test]
