@@ -82,7 +82,24 @@ impl WindowsCredentialStore {
 
     fn entry(&self) -> Result<keyring::Entry, CredentialError> {
         keyring::Entry::new(&self.service, &self.username)
-            .map_err(|e| CredentialError::Backend(e.to_string()))
+            .map_err(|e| CredentialError::Backend(describe_keyring_error_ja(&e).to_string()))
+    }
+}
+
+#[cfg(windows)]
+fn describe_keyring_error_ja(err: &keyring::Error) -> &'static str {
+    match err {
+        keyring::Error::NoStorageAccess(_) => {
+            "Windows 資格情報マネージャーへアクセスできませんでした"
+        }
+        keyring::Error::TooLong(_, _) => {
+            "プロキシパスワードが長すぎるため Windows 資格情報マネージャーに保存できませんでした"
+        }
+        keyring::Error::BadEncoding(_) => {
+            "Windows 資格情報マネージャーの保存データを読み取れませんでした"
+        }
+        keyring::Error::Invalid(_, _) => "資格情報の指定形式が不正です",
+        _ => "Windows 資格情報マネージャーとの連携に失敗しました",
     }
 }
 
@@ -93,22 +110,26 @@ impl ProxyCredentialStore for WindowsCredentialStore {
         match entry.get_password() {
             Ok(password) => Ok(Some(password)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(CredentialError::Backend(err.to_string())),
+            Err(err) => Err(CredentialError::Backend(
+                describe_keyring_error_ja(&err).to_string(),
+            )),
         }
     }
 
     fn set_proxy_password(&self, password: &str) -> Result<(), CredentialError> {
         let entry = self.entry()?;
-        entry
-            .set_password(password)
-            .map_err(|err| CredentialError::Backend(err.to_string()))
+        entry.set_password(password).map_err(|err| {
+            CredentialError::Backend(describe_keyring_error_ja(&err).to_string())
+        })
     }
 
     fn delete_proxy_password(&self) -> Result<(), CredentialError> {
         let entry = self.entry()?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(CredentialError::Backend(err.to_string())),
+            Err(err) => Err(CredentialError::Backend(
+                describe_keyring_error_ja(&err).to_string(),
+            )),
         }
     }
 }

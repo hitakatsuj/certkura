@@ -28,8 +28,12 @@ pub enum X509Error {
 impl fmt::Display for X509Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ParseFailed(msg) => write!(f, "X.509 証明書の解析に失敗しました: {msg}"),
-            Self::TimestampFormat(msg) => write!(f, "日時のフォーマットに失敗しました: {msg}"),
+            Self::ParseFailed(_) => {
+                write!(f, "X.509 証明書の解析に失敗しました（証明書データの形式が不正です）")
+            }
+            Self::TimestampFormat(_) => {
+                write!(f, "証明書の有効期間日時の形式を処理できませんでした")
+            }
         }
     }
 }

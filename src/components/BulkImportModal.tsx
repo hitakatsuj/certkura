@@ -1,5 +1,6 @@
 import { useEffect, useState, type ChangeEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { formatUiError } from "../utils/errorMessages";
 import type {
   BulkImportCommandResponse,
   BulkImportInput,
@@ -70,7 +71,12 @@ export function BulkImportModal({
     } catch (err: unknown) {
       setSelectedFileName(null);
       setSelectedFileBytes(null);
-      setError(`ファイルの読み込みに失敗しました: ${String(err)}`);
+      setError(
+        `ファイルの読み込みに失敗しました: ${formatUiError(
+          err,
+          "ファイルを読み込めませんでした。"
+        )}`
+      );
     }
   };
 
@@ -102,7 +108,7 @@ export function BulkImportModal({
       setResult(response.result);
       onImported(response.targetsStore);
     } catch (err: unknown) {
-      setError(String(err));
+      setError(formatUiError(err, "一括取り込みに失敗しました。"));
     } finally {
       setImporting(false);
     }

@@ -20,6 +20,7 @@ import {
   type CheckRunResult,
   type CheckStatus,
   type CorruptBackupInfo,
+  type ExportCsvResponse,
   type ListSortKey,
   type ProxyPasswordMigrationStatus,
   type RefreshTargetCtResponse,
@@ -53,6 +54,8 @@ import {
   sortTargetRows,
   type TargetListRow,
 } from "./utils/listView";
+import { buildCsvExportRows, buildDefaultCsvFilename } from "./utils/csvExport";
+import { formatUiError } from "./utils/errorMessages";
 import "./App.css";
 
 function getEntryStatus(entry: TargetEntry): CheckStatus {
@@ -300,7 +303,8 @@ function App() {
   const refreshingCtRef = useRef<boolean>(false);
   const [ctRefreshFeedback, setCtRefreshFeedback] =
     useState<CtRefreshFeedback | null>(null);
-  const isBusy = isRunning || refreshingCtTargetId !== null;
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const isBusy = isRunning || refreshingCtTargetId !== null || exportingCsv;
 
   const applyTargetsStore = useCallback((store: TargetsStore) => {
     setSchemaVersion(store.schemaVersion);
@@ -374,7 +378,9 @@ function App() {
           await invoke<AppSettings>("save_settings", { request });
         })
         .catch((err: unknown) => {
-          setNoticeMessage(`一覧表示設定の保存に失敗しました: ${String(err)}`);
+          setNoticeMessage(
+            `一覧表示設定の保存に失敗しました: ${formatUiError(err)}`
+          );
         });
     },
     []
@@ -435,7 +441,9 @@ function App() {
       })
       .catch((err: unknown) => {
         if (!active) return;
-        setBootstrapError(String(err));
+        setBootstrapError(
+          formatUiError(err, "初期データの読み込みに失敗しました。")
+        );
         setNoticeMessage("初期データの読み込みに失敗しました。");
       });
     return () => {
@@ -551,12 +559,16 @@ function App() {
     settings.listSortDirection,
   ]);
 
-  const firstVisibleTarget = useMemo(() => {
+  const visibleRowsForExport = useMemo(() => {
     if (settings.groupByIssuer) {
-      return issuerGroups[0]?.rows[0]?.entry ?? null;
+      return issuerGroups.flatMap((group) => group.rows);
     }
-    return sortedRows[0]?.entry ?? null;
+    return sortedRows;
   }, [settings.groupByIssuer, issuerGroups, sortedRows]);
+
+  const firstVisibleTarget = useMemo(() => {
+    return visibleRowsForExport[0]?.entry ?? null;
+  }, [visibleRowsForExport]);
 
   const selectedTarget = useMemo(() => {
     return (
@@ -672,7 +684,7 @@ function App() {
       setDeletingTarget(null);
       setNoticeMessage(`${removedLabel} を削除しました。`);
     } catch (err: unknown) {
-      setDeleteError(String(err));
+      setDeleteError(formatUiError(err, "監視対象の削除に失敗しました。"));
     } finally {
       setDeletingBusy(false);
     }
@@ -752,7 +764,7 @@ function App() {
         );
       }
     } catch (err: unknown) {
-      setNoticeMessage(`確認実行エラー: ${String(err)}`);
+      setNoticeMessage(`確認実行エラー: ${formatUiError(err)}`);
       try {
         const reloaded = await invoke<TargetsLoadResponse>("load_targets");
         applyTargetsStore(reloaded.targetsStore);
@@ -776,7 +788,39 @@ function App() {
     try {
       await invoke<boolean>("cancel_check_run");
     } catch (err: unknown) {
-      setNoticeMessage(`中止要求エラー: ${String(err)}`);
+      setNoticeMessage(`中止要求エラー: ${formatUiError(err)}`);
+    }
+  };
+
+  // CSV 出力（現在の一覧表示: フィルタ・ソート適用後の行と並び）
+  const handleExportCsv = async () => {
+    if (isBusy || visibleRowsForExport.length === 0) return;
+    setExportingCsv(true);
+    try {
+      const rows = buildCsvExportRows(visibleRowsForExport);
+      const response = await invoke<ExportCsvResponse>("export_csv", {
+        request: {
+          rows,
+          defaultFileName: buildDefaultCsvFilename(),
+        },
+      });
+      if (response.cancelled) {
+        return;
+      }
+      setNoticeMessage(
+        `CSV を出力しました（${response.rowCount} 件${
+          response.savedPath ? `・${response.savedPath}` : ""
+        }）。`
+      );
+    } catch (err: unknown) {
+      setNoticeMessage(
+        `CSV 出力に失敗しました: ${formatUiError(
+          err,
+          "CSV ファイルの保存に失敗しました。"
+        )}`
+      );
+    } finally {
+      setExportingCsv(false);
     }
   };
 
@@ -834,7 +878,7 @@ function App() {
         setNoticeMessage(`${target.fqdn} の CT 再照合が完了しました。`);
       }
     } catch (err: unknown) {
-      const msg = String(err);
+      const msg = formatUiError(err, "CT 再照合に失敗しました。");
       setCtRefreshFeedback({
         targetId: target.id,
         kind: "error",
@@ -1023,6 +1067,15 @@ function App() {
             disabled={isBusy}
           >
             一括取り込み
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={handleExportCsv}
+            disabled={isBusy || visibleRowsForExport.length === 0}
+            title="現在の一覧表示（フィルタ・ソート適用後）を CSV ファイルに出力します"
+          >
+            {exportingCsv ? "CSV出力中..." : "CSV出力"}
           </button>
         </div>
 

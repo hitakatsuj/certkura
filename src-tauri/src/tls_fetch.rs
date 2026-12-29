@@ -58,8 +58,11 @@ impl fmt::Display for TlsFetchError {
         match self {
             Self::InvalidTarget(msg) => write!(f, "接続先指定が不正です: {msg}"),
             Self::InvalidProxy(msg) => write!(f, "プロキシ設定が不正です: {msg}"),
-            Self::DnsResolution { host, source } => {
-                write!(f, "DNS 名前解決に失敗しました ({host}): {source}")
+            Self::DnsResolution { host, .. } => {
+                write!(
+                    f,
+                    "DNS 名前解決に失敗しました ({host})。ホスト名やネットワーク接続を確認してください"
+                )
             }
             Self::TcpConnect { host, port, detail } => {
                 write!(f, "TCP 接続に失敗しました ({host}:{port}): {detail}")
@@ -76,6 +79,71 @@ impl fmt::Display for TlsFetchError {
             Self::TlsHandshakeFailed(msg) => write!(f, "TLS ハンドシェイクに失敗しました: {msg}"),
             Self::NoPeerCertificates => write!(f, "サーバーから証明書が提示されませんでした"),
         }
+    }
+}
+
+fn describe_io_error_ja(err: &io::Error) -> &'static str {
+    match err.kind() {
+        io::ErrorKind::ConnectionRefused => "接続が拒否されました",
+        io::ErrorKind::ConnectionReset => "相手側から接続がリセットされました",
+        io::ErrorKind::ConnectionAborted => "接続が中断されました",
+        io::ErrorKind::NotConnected => "接続が確立されていません",
+        io::ErrorKind::TimedOut => "接続がタイムアウトしました",
+        io::ErrorKind::UnexpectedEof => "通信の途中で接続が切断されました",
+        io::ErrorKind::HostUnreachable => "対象ホストに到達できません",
+        io::ErrorKind::NetworkUnreachable => "ネットワークに到達できません",
+        io::ErrorKind::PermissionDenied => "通信がアクセス権限またはファイアウォールで拒否されました",
+        io::ErrorKind::AddrNotAvailable => "接続先アドレスを利用できません",
+        io::ErrorKind::BrokenPipe => "通信経路が切断されました",
+        _ => "通信中にエラーが発生しました",
+    }
+}
+
+fn describe_rustls_error_ja(err: &rustls::Error) -> String {
+    match err {
+        rustls::Error::InvalidCertificate(_) => {
+            "サーバー証明書を信頼できないか、証明書の内容が不正です".to_string()
+        }
+        rustls::Error::AlertReceived(alert) => match alert {
+            rustls::AlertDescription::HandshakeFailure => {
+                "サーバーと TLS プロトコルまたは暗号スイートが合意できませんでした".to_string()
+            }
+            rustls::AlertDescription::ProtocolVersion => {
+                "サーバーが対応していない TLS バージョンです".to_string()
+            }
+            rustls::AlertDescription::UnrecognisedName => {
+                "サーバーが指定されたホスト名（SNI）を認識しませんでした".to_string()
+            }
+            rustls::AlertDescription::CertificateExpired => {
+                "サーバーから証明書期限切れの通知を受け取りました".to_string()
+            }
+            rustls::AlertDescription::BadCertificate => {
+                "サーバーからクライアント証明書不正の通知を受け取りました".to_string()
+            }
+            rustls::AlertDescription::CertificateRequired => {
+                "サーバーがクライアント証明書（mTLS）を要求しています".to_string()
+            }
+            rustls::AlertDescription::InternalError => {
+                "サーバー側で TLS 内部エラーが発生しました".to_string()
+            }
+            _ => "サーバーから TLS エラー通知（Alert）を受け取りました".to_string(),
+        },
+        rustls::Error::InappropriateMessage { .. }
+        | rustls::Error::InappropriateHandshakeMessage { .. }
+        | rustls::Error::InvalidMessage(_) => {
+            "サーバーから不正な TLS 応答を受信しました（HTTPS 非対応ポートの可能性があります）"
+                .to_string()
+        }
+        rustls::Error::PeerIncompatible(_) => {
+            "サーバーと互換性のある TLS 設定が見つかりませんでした".to_string()
+        }
+        rustls::Error::PeerMisbehaved(_) => {
+            "サーバーが TLS プロトコル仕様に反する応答を返しました".to_string()
+        }
+        rustls::Error::NoCertificatesPresented => {
+            "サーバーから証明書が提示されませんでした".to_string()
+        }
+        _ => "TLS 通信中にプロトコルエラーが発生しました".to_string(),
     }
 }
 
@@ -632,7 +700,9 @@ impl TlsFetcher {
         let verifier = Arc::new(NoCertificateVerification::new(Arc::clone(&provider)));
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| TlsFetchError::TlsHandshakeFailed(e.to_string()))?
+            .map_err(|_| {
+                TlsFetchError::TlsHandshakeFailed("TLS クライアントの初期化に失敗しました".to_string())
+            })?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
@@ -662,7 +732,9 @@ impl TlsFetcher {
         let provider = ring_crypto_provider();
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| TlsFetchError::TlsHandshakeFailed(e.to_string()))?
+            .map_err(|_| {
+                TlsFetchError::TlsHandshakeFailed("TLS クライアントの初期化に失敗しました".to_string())
+            })?
             .with_root_certificates(roots)
             .with_no_client_auth();
 
@@ -719,17 +791,20 @@ impl TlsFetcher {
 }
 
 fn classify_tls_io_error(err: io::Error, verify_mode: bool) -> TlsFetchError {
-    if verify_mode
-        && let Some(inner) = err.get_ref()
+    if let Some(inner) = err.get_ref()
         && let Some(rustls_err) = inner.downcast_ref::<rustls::Error>()
-        && matches!(rustls_err, rustls::Error::InvalidCertificate(_))
     {
-        return TlsFetchError::TlsVerifyFailed(rustls_err.to_string());
+        let message = describe_rustls_error_ja(rustls_err);
+        if verify_mode {
+            return TlsFetchError::TlsVerifyFailed(message);
+        }
+        return TlsFetchError::TlsHandshakeFailed(message);
     }
+    let message = describe_io_error_ja(&err).to_string();
     if verify_mode {
-        TlsFetchError::TlsVerifyFailed(err.to_string())
+        TlsFetchError::TlsVerifyFailed(message)
     } else {
-        TlsFetchError::TlsHandshakeFailed(err.to_string())
+        TlsFetchError::TlsHandshakeFailed(message)
     }
 }
 
@@ -785,15 +860,15 @@ async fn perform_http_connect(
         .write_all(req.as_bytes())
         .await
         .map_err(|e| TlsFetchError::ProxyConnectFailed {
-            status_line: "WRITE_ERROR".to_string(),
-            detail: e.to_string(),
+            status_line: "送信エラー".to_string(),
+            detail: describe_io_error_ja(&e).to_string(),
         })?;
     stream
         .flush()
         .await
         .map_err(|e| TlsFetchError::ProxyConnectFailed {
-            status_line: "FLUSH_ERROR".to_string(),
-            detail: e.to_string(),
+            status_line: "送信エラー".to_string(),
+            detail: describe_io_error_ja(&e).to_string(),
         })?;
 
     let mut buf = Vec::with_capacity(256);
@@ -801,7 +876,7 @@ async fn perform_http_connect(
     loop {
         if buf.len() >= MAX_CONNECT_RESPONSE_BYTES {
             return Err(TlsFetchError::ProxyConnectFailed {
-                status_line: "HEADER_TOO_LARGE".to_string(),
+                status_line: "応答サイズ超過".to_string(),
                 detail: "プロキシの CONNECT レスポンスヘッダが上限サイズを超えました".to_string(),
             });
         }
@@ -809,12 +884,12 @@ async fn perform_http_connect(
             .read(&mut byte)
             .await
             .map_err(|e| TlsFetchError::ProxyConnectFailed {
-                status_line: "READ_ERROR".to_string(),
-                detail: e.to_string(),
+                status_line: "受信エラー".to_string(),
+                detail: describe_io_error_ja(&e).to_string(),
             })?;
         if n == 0 {
             return Err(TlsFetchError::ProxyConnectFailed {
-                status_line: "EOF".to_string(),
+                status_line: "接続切断".to_string(),
                 detail: "CONNECT レスポンス受信前にプロキシ接続が閉じられました".to_string(),
             });
         }
@@ -992,7 +1067,7 @@ pub(crate) async fn connect_addrs_happy_eyeballs(
                         return Ok(stream);
                     }
                     Some(Ok((addr, Err(err)))) => {
-                        last_error = Some(format!("{addr}: {err}"));
+                        last_error = Some(format!("{addr}: {}", describe_io_error_ja(&err)));
                         // 先行失敗時は待たずにすぐ次のアドレスを試す
                         if let Some(next_addr) = iter.next() {
                             in_flight.spawn(async move {
@@ -1002,8 +1077,8 @@ pub(crate) async fn connect_addrs_happy_eyeballs(
                             break;
                         }
                     }
-                    Some(Err(join_err)) => {
-                        last_error = Some(format!("接続タスク異常終了: {join_err}"));
+                    Some(Err(_)) => {
+                        last_error = Some("接続処理が予期せず中断されました".to_string());
                         if in_flight.is_empty() {
                             if let Some(next_addr) = iter.next() {
                                 in_flight.spawn(async move {
@@ -1031,10 +1106,10 @@ pub(crate) async fn connect_addrs_happy_eyeballs(
                                 return Ok(stream);
                             }
                             Ok((addr, Err(err))) => {
-                                last_error = Some(format!("{addr}: {err}"));
+                                last_error = Some(format!("{addr}: {}", describe_io_error_ja(&err)));
                             }
-                            Err(join_err) => {
-                                last_error = Some(format!("接続タスク異常終了: {join_err}"));
+                            Err(_) => {
+                                last_error = Some("接続処理が予期せず中断されました".to_string());
                             }
                         }
                     }

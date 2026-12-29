@@ -18,10 +18,10 @@ pub use commands::BootstrapInfo;
 
 #[cfg(feature = "tauri-app")]
 use commands::{
-    BulkImportCommandResponse, BulkImportInput, CheckRunResult, RefreshTargetCtRequest,
-    RefreshTargetCtResponse, ResultsLoadResponse, RunManager, SaveSettingsRequest,
-    SettingsLoadResponse, StartCheckRunRequest, TargetsLoadResponse, ValidateTargetRequest,
-    ValidateTargetResponse,
+    BulkImportCommandResponse, BulkImportInput, CheckRunResult, ExportCsvRequest,
+    ExportCsvResponse, RefreshTargetCtRequest, RefreshTargetCtResponse, ResultsLoadResponse,
+    RunManager, SaveSettingsRequest, SettingsLoadResponse, StartCheckRunRequest,
+    TargetsLoadResponse, ValidateTargetRequest, ValidateTargetResponse,
 };
 #[cfg(feature = "tauri-app")]
 use credentials::default_credential_store;
@@ -158,10 +158,53 @@ async fn refresh_target_ct(
     commands::refresh_target_ct_with(&app_store, request).await
 }
 
+/// 現在の一覧表示を保存ダイアログ経由で BOM 付き UTF-8 CSV ファイルへ出力するコマンド。
+///
+/// フロントエンド側の capability を広げないため、`tauri-plugin-dialog` は Rust 側コマンド内からのみ呼び出す。
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+async fn export_csv(
+    app: tauri::AppHandle,
+    request: ExportCsvRequest,
+) -> Result<ExportCsvResponse, String> {
+    use tauri_plugin_dialog::DialogExt as _;
+
+    let default_name = csv_export::sanitize_export_filename(
+        request.default_file_name.as_deref(),
+        time::OffsetDateTime::now_utc(),
+    );
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("CSVファイルの保存先を選択")
+        .set_file_name(&default_name)
+        .add_filter("CSV ファイル", &["csv"])
+        .save_file(move |file_path| {
+            let _ = tx.send(file_path);
+        });
+
+    let selected = rx.await.map_err(|_| {
+        "保存ダイアログの結果を受け取れませんでした。もう一度お試しください。".to_string()
+    })?;
+
+    let Some(file_path) = selected else {
+        return Ok(ExportCsvResponse::cancelled());
+    };
+
+    let path = file_path.into_path().map_err(|_| {
+        "選択された保存先をローカルファイルパスとして処理できませんでした。ローカルフォルダを選択してください。"
+            .to_string()
+    })?;
+
+    commands::export_csv_to_path_with(&path, &request.rows)
+}
+
 #[cfg(feature = "tauri-app")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(RunManager::new())
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
@@ -177,7 +220,8 @@ pub fn run() {
             record_ct_consent,
             start_check_run,
             cancel_check_run,
-            refresh_target_ct
+            refresh_target_ct,
+            export_csv
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
