@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { formatUiError } from "../utils/errorMessages";
 import type {
   AppSettings,
   ProxyPasswordUpdate,
@@ -97,7 +98,7 @@ export function SettingsModal({
         "Credential Manager からプロキシパスワードを削除しました。"
       );
     } catch (err: unknown) {
-      setError(String(err));
+      setError(formatUiError(err, "プロキシパスワードの削除に失敗しました。"));
     } finally {
       setDeletingPw(false);
     }
@@ -183,7 +184,7 @@ export function SettingsModal({
       onSettingsSaved(updated);
       onClose();
     } catch (err: unknown) {
-      setError(String(err));
+      setError(formatUiError(err, "設定の保存に失敗しました。"));
     } finally {
       setSaving(false);
     }

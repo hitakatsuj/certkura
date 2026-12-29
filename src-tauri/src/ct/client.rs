@@ -232,7 +232,7 @@ pub fn build_reqwest_proxy(resolved: &ResolvedProxy) -> Result<reqwest::Proxy, C
     };
 
     let mut proxy = reqwest::Proxy::all(&proxy_url)
-        .map_err(|e| CtFetchError::ProxyConfig(format!("プロキシ URL が不正です: {e}")))?;
+        .map_err(|_| CtFetchError::ProxyConfig("プロキシのアドレス形式が不正です".to_string()))?;
 
     if let Some(username) = &resolved.username {
         let password = resolved.password.as_deref().unwrap_or("");
@@ -278,7 +278,21 @@ impl ReqwestCtTransport {
 
         builder
             .build()
-            .map_err(|e| CtFetchError::ClientBuild(e.to_string()))
+            .map_err(|_| CtFetchError::ClientBuild("HTTP クライアントの初期化に失敗しました".to_string()))
+    }
+}
+
+fn describe_reqwest_error_ja(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "応答が制限時間内に返りませんでした"
+    } else if err.is_connect() {
+        "crt.sh へ接続できませんでした（ネットワークまたはプロキシ設定を確認してください）"
+    } else if err.is_body() || err.is_decode() {
+        "応答データの受信中に通信が中断されました"
+    } else if err.is_redirect() {
+        "リダイレクト処理に失敗しました"
+    } else {
+        "通信中にエラーが発生しました（ネットワークまたはプロキシ設定を確認してください）"
     }
 }
 
@@ -291,10 +305,11 @@ impl CtHttpTransport for ReqwestCtTransport {
             let client = self.build_client(request)?;
 
             let mut response = client.get(&request.url).send().await.map_err(|e| {
+                let detail = describe_reqwest_error_ja(&e).to_string();
                 if e.is_timeout() {
-                    CtFetchError::Timeout(e.to_string())
+                    CtFetchError::Timeout(detail)
                 } else {
-                    CtFetchError::Network(e.to_string())
+                    CtFetchError::Network(detail)
                 }
             })?;
 
@@ -317,10 +332,11 @@ impl CtHttpTransport for ReqwestCtTransport {
             // チャンク単位で読み込み、途中で上限を超えたら即中断（リトライなし）
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|e| {
+                let detail = describe_reqwest_error_ja(&e).to_string();
                 if e.is_timeout() {
-                    CtFetchError::Timeout(e.to_string())
+                    CtFetchError::Timeout(detail)
                 } else {
-                    CtFetchError::Network(e.to_string())
+                    CtFetchError::Network(detail)
                 }
             })? {
                 append_chunk_with_limit(&mut body, &chunk, request.max_response_bytes)?;

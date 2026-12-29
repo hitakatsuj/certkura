@@ -129,7 +129,9 @@ pub fn parse_crt_sh_http_response(
         return Err(CtParseError::EmptyBody);
     }
 
-    let text = std::str::from_utf8(body).map_err(|e| CtParseError::InvalidUtf8(e.to_string()))?;
+    let text = std::str::from_utf8(body).map_err(|_| {
+        CtParseError::InvalidUtf8("応答の文字コードを UTF-8 として解釈できませんでした".to_string())
+    })?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(CtParseError::EmptyBody);
@@ -147,8 +149,8 @@ pub fn parse_crt_sh_http_response(
         ));
     }
 
-    let value: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|e| CtParseError::InvalidJson(e.to_string()))?;
+    let value: serde_json::Value = serde_json::from_str(trimmed)
+        .map_err(|_| CtParseError::InvalidJson("応答データの JSON 形式が不正です".to_string()))?;
 
     let arr = value.as_array().ok_or_else(|| {
         CtParseError::InvalidJson("トップレベル JSON が配列ではありません".to_string())
@@ -158,27 +160,28 @@ pub fn parse_crt_sh_http_response(
         return Ok(ParsedCrtShResponse::NoRecords);
     }
 
-    let rows: Vec<CrtShJsonRow> = serde_json::from_value(value)
-        .map_err(|e| CtParseError::InvalidJson(format!("レコード形式が不正です: {e}")))?;
+    let rows: Vec<CrtShJsonRow> = serde_json::from_value(value).map_err(|_| {
+        CtParseError::InvalidJson("レコードに必要な項目が不足しているか形式が不正です".to_string())
+    })?;
 
     let mut candidates = Vec::with_capacity(rows.len());
     for (idx, row) in rows.into_iter().enumerate() {
         let issuer_name = row.issuer_name.trim().to_string();
         if issuer_name.is_empty() {
             return Err(CtParseError::InvalidRecord(format!(
-                "レコード #{idx} の issuer_name が空です"
+                "レコード #{idx} の発行者名が空です"
             )));
         }
 
         let serial_number = normalize_serial_str(&row.serial_number).map_err(|e| {
-            CtParseError::InvalidRecord(format!("レコード #{idx} の serial_number が不正: {e}"))
+            CtParseError::InvalidRecord(format!("レコード #{idx} のシリアル番号が不正です: {e}"))
         })?;
 
         let not_before_dt = parse_crt_sh_timestamp(&row.not_before).map_err(|e| {
-            CtParseError::InvalidRecord(format!("レコード #{idx} の not_before が不正: {e}"))
+            CtParseError::InvalidRecord(format!("レコード #{idx} の有効開始日時が不正です: {e}"))
         })?;
         let not_after_dt = parse_crt_sh_timestamp(&row.not_after).map_err(|e| {
-            CtParseError::InvalidRecord(format!("レコード #{idx} の not_after が不正: {e}"))
+            CtParseError::InvalidRecord(format!("レコード #{idx} の有効期限日時が不正です: {e}"))
         })?;
 
         let not_before = format_rfc3339_utc(not_before_dt)

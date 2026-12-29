@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { formatUiError } from "../utils/errorMessages";
 import {
   TARGET_KIND_LABELS,
   type AppSettings,
@@ -129,7 +130,7 @@ export function TargetModal({
       setCtOptIn(true);
       setConsentOpen(false);
     } catch (err: unknown) {
-      setConsentError(String(err));
+      setConsentError(formatUiError(err, "初回同意の記録に失敗しました。"));
     } finally {
       setConsentSubmitting(false);
     }
@@ -185,7 +186,7 @@ export function TargetModal({
       );
       onClose();
     } catch (err: unknown) {
-      setSubmitError(String(err));
+      setSubmitError(formatUiError(err, "監視対象の保存に失敗しました。"));
     } finally {
       setSaving(false);
     }

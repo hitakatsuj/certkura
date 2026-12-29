@@ -460,10 +460,16 @@ impl ChainVerifier {
         if issues.is_empty() {
             let detail = if let Some(err) = intermediate_parse_err {
                 err
-            } else if !webpki_errors.is_empty() {
-                webpki_errors.join("; ")
+            } else if let Some(err) = usage_err {
+                describe_webpki_error_ja(err).to_string()
+            } else if let Err(err) = &end_entity {
+                describe_webpki_error_ja(err).to_string()
+            } else if let Some(err) = name_err {
+                describe_webpki_error_ja(err).to_string()
+            } else if server_name.is_err() {
+                "接続先ホスト名が証明書検証用の形式として不正です".to_string()
             } else {
-                "不明な検証エラー".to_string()
+                "証明書の検証に失敗しました".to_string()
             };
             issues.push(ChainVerifyReason::InvalidCertificate(detail));
         }
@@ -493,6 +499,30 @@ impl ChainVerifier {
             },
             diagnostics: Some(diagnostics),
         }
+    }
+}
+
+/// `rustls-webpki` の検証エラーを利用者向けの日本語文言へ変換する（内部診断用の `webpki_error` 文字列は別途保持）。
+fn describe_webpki_error_ja(err: &webpki::Error) -> &'static str {
+    match err {
+        webpki::Error::BadDer | webpki::Error::BadDerTime => {
+            "証明書のデータ形式が破損しているか不正です"
+        }
+        webpki::Error::CaUsedAsEndEntity => "CA 証明書がサーバー証明書として使用されています",
+        webpki::Error::CertExpired { .. } => "証明書の有効期限が切れています",
+        webpki::Error::CertNotValidYet { .. } => "証明書はまだ有効期間前です",
+        webpki::Error::CertNotValidForName(_) => "証明書の対象名が接続先ホスト名と一致しません",
+        webpki::Error::InvalidSignatureForPublicKey => "証明書のデジタル署名が不正です",
+        webpki::Error::RequiredEkuNotFoundContext(_) => {
+            "証明書にサーバー認証用の拡張キー使用法（EKU）が含まれていません"
+        }
+        webpki::Error::UnknownIssuer => "信頼できる認証局（CA）から発行された証明書ではありません",
+        webpki::Error::UnsupportedSignatureAlgorithmContext(_)
+        | webpki::Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_) => {
+            "サポートされていない署名アルゴリズムが使用されています"
+        }
+        webpki::Error::UnsupportedCertVersion => "サポートされていない証明書バージョンです",
+        _ => "証明書チェーンの検証に失敗しました",
     }
 }
 

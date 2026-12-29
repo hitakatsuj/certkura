@@ -107,7 +107,7 @@ impl fmt::Display for BulkImportError {
             Self::InvalidUtf8(err) => {
                 write!(
                     f,
-                    "入力データが有効な UTF-8 ではありません（位置 {} バイト付近）: {err}",
+                    "入力データが有効な UTF-8 ではありません（Shift_JIS 等で保存されている場合は UTF-8 形式で保存し直してください。位置 {} バイト付近）",
                     err.valid_up_to()
                 )
             }
@@ -280,7 +280,11 @@ pub fn normalize_host(raw_host: &str) -> Result<String, TargetValidationError> {
     }
 
     let ascii = idna::domain_to_ascii_strict(without_trailing_dot)
-        .map_err(|err| TargetValidationError::InvalidIdn(err.to_string()))?
+        .map_err(|_| {
+            TargetValidationError::InvalidIdn(
+                "ドメイン名の表記が不正です（使用できない文字が含まれています）".to_string(),
+            )
+        })?
         .to_ascii_lowercase();
 
     validate_ascii_hostname(&ascii)?;

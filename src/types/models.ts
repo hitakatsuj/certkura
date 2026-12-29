@@ -342,3 +342,30 @@ export const CT_STATUS_LABELS: Record<CtStatus, string> = {
   no_valid_records: "有効な発行記録なし",
   failed: "照合失敗",
 };
+
+export type CsvValueSource = "direct" | "ct_representative" | "none";
+
+export interface CsvExportRow {
+  fqdn: string;
+  port: number;
+  kind: string;
+  status: string;
+  daysRemaining?: number;
+  notAfter?: string;
+  issuer?: string;
+  valueSource: CsvValueSource;
+  ctStatus?: string;
+  memo: string;
+  checkedAt?: string;
+}
+
+export interface ExportCsvRequest {
+  rows: CsvExportRow[];
+  defaultFileName?: string;
+}
+
+export interface ExportCsvResponse {
+  cancelled: boolean;
+  savedPath?: string;
+  rowCount: number;
+}

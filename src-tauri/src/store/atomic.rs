@@ -67,27 +67,45 @@ impl fmt::Display for StoreError {
         match self {
             Self::PathResolve(e) => write!(f, "{e}"),
             Self::Io { path, source } => {
-                write!(f, "ファイル操作に失敗しました ({}): {source}", path.display())
-            }
-            Self::Serialize { path, source } => {
                 write!(
                     f,
-                    "JSON のシリアライズに失敗しました ({}): {source}",
+                    "ファイル操作に失敗しました ({}): {}",
+                    path.display(),
+                    describe_store_io_error_ja(source)
+                )
+            }
+            Self::Serialize { path, .. } => {
+                write!(
+                    f,
+                    "データの JSON 形式への変換に失敗しました ({})",
                     path.display()
                 )
             }
             Self::CorruptEvacuateFailed {
                 original_path,
                 backup_path,
-                parse_reason,
                 io_source,
+                ..
             } => write!(
                 f,
-                "破損ファイル {} の退避 ({}) に失敗しました (原因: {parse_reason}): {io_source}",
+                "破損ファイル {} の退避 ({}) に失敗しました: {}",
                 original_path.display(),
-                backup_path.display()
+                backup_path.display(),
+                describe_store_io_error_ja(io_source)
             ),
         }
+    }
+}
+
+fn describe_store_io_error_ja(err: &io::Error) -> &'static str {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => {
+            "アクセス権限がないか、ファイルが他のアプリで使用中です"
+        }
+        io::ErrorKind::NotFound => "ファイルまたはフォルダが見つかりません",
+        io::ErrorKind::AlreadyExists => "同名のファイルがすでに存在します",
+        io::ErrorKind::ReadOnlyFilesystem => "保存先が読み取り専用です",
+        _ => "ファイルの読み書き中にエラーが発生しました",
     }
 }
 

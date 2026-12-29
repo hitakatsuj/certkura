@@ -8,6 +8,7 @@ use crate::credentials::{
     default_credential_store, migrate_legacy_proxy_password, ProxyCredentialStore,
     ProxyPasswordMigrationStatus,
 };
+use crate::csv_export::{write_csv_to_path, CsvExportRow};
 use crate::ct::{
     check_ct_eligibility, extract_ct_result, is_ct_eligible, normalize_fqdn,
     parse_crt_sh_timestamp, CtCacheMetadata, CtCacheRepository, CtClient, CtDeniedReason,
@@ -277,6 +278,41 @@ pub struct RefreshTargetCtRequest {
     pub target_id: String,
 }
 
+/// CSV エクスポートコマンドのリクエスト。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportCsvRequest {
+    /// 現在の一覧表示（フィルタ・ソート済み）の行一覧。
+    pub rows: Vec<CsvExportRow>,
+    /// 既定ファイル名（`certkura-YYYYMMDD.csv` 形式）。未指定時は Rust 側で補完する。
+    #[serde(default)]
+    pub default_file_name: Option<String>,
+}
+
+/// CSV エクスポートコマンドのレスポンス。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportCsvResponse {
+    /// 保存ダイアログでキャンセルされた場合は `true`。
+    pub cancelled: bool,
+    /// 保存先ファイルパス（保存成功時のみ）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_path: Option<String>,
+    /// 書き出したデータ行数（ヘッダ行を除く）。
+    pub row_count: usize,
+}
+
+impl ExportCsvResponse {
+    /// キャンセル応答を生成する。
+    pub fn cancelled() -> Self {
+        Self {
+            cancelled: true,
+            saved_path: None,
+            row_count: 0,
+        }
+    }
+}
+
 /// 単体 CT 再照合が二重ガードにより拒否された理由（フロントエンド公開 DTO）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -469,7 +505,7 @@ impl RunManager {
     pub fn start_run(&self, run_id: String) -> Result<CancellationToken, String> {
         let trimmed = run_id.trim();
         if trimmed.is_empty() {
-            return Err("runId が空です".to_string());
+            return Err("確認実行の識別情報が不正です。もう一度お試しください。".to_string());
         }
         let mut guard = self
             .active
@@ -1108,7 +1144,7 @@ where
 
     let report = tls_handle
         .await
-        .map_err(|e| format!("TLS チェック実行タスクが異常終了しました: {e}"))?;
+        .map_err(|_| "TLS 確認処理が予期せず中断されました。もう一度お試しください。".to_string())?;
     if let Some(handle) = ct_handle {
         let _ = handle.await;
     }
@@ -1162,7 +1198,7 @@ pub async fn refresh_target_ct_with_ct(
 ) -> Result<RefreshTargetCtResponse, String> {
     let target_id = request.target_id.trim();
     if target_id.is_empty() {
-        return Err("targetId が空です".to_string());
+        return Err("対象が指定されていません。".to_string());
     }
 
     let targets_store = app_store.load_targets().map_err(|e| e.to_string())?.data;
@@ -1272,37 +1308,52 @@ pub fn save_results_with(
     app_store.save_results(&request).map_err(|e| e.to_string())
 }
 
+/// 指定パスへ CSV ファイルを出力する（`export_csv` コマンドのテスト可能な本体）。
+pub fn export_csv_to_path_with(
+    path: &std::path::Path,
+    rows: &[CsvExportRow],
+) -> Result<ExportCsvResponse, String> {
+    let row_count = write_csv_to_path(path, rows).map_err(|e| e.to_string())?;
+    Ok(ExportCsvResponse {
+        cancelled: false,
+        saved_path: Some(path.to_string_lossy().into_owned()),
+        row_count,
+    })
+}
+
 fn validate_targets_store(store: &TargetsStore) -> Result<(), String> {
     if store.schema_version == 0 {
-        return Err("schemaVersion は 1 以上である必要があります".to_string());
+        return Err("データ形式バージョンが不正です。".to_string());
     }
     if let Some(last_run) = &store.last_run_at
         && last_run.trim().is_empty()
     {
-        return Err("lastRunAt が空文字列です".to_string());
+        return Err("最終確認日時の形式が不正です。".to_string());
     }
 
     let mut seen_ids = HashSet::with_capacity(store.targets.len());
     for (idx, entry) in store.targets.iter().enumerate() {
         let id = entry.id.trim();
         if id.is_empty() {
-            return Err(format!("targets[{idx}].id が空です"));
+            return Err(format!("{} 件目の監視対象に識別子がありません。", idx + 1));
         }
         if !seen_ids.insert(id) {
-            return Err(format!("重複したターゲット ID が含まれています: {id}"));
+            return Err(format!("重複した監視対象 ID が含まれています: {id}"));
         }
         let fqdn = entry.fqdn.trim();
         if fqdn.is_empty() {
-            return Err(format!("targets[{idx}].fqdn が空です"));
+            return Err(format!("{} 件目の監視対象の FQDN が空です。", idx + 1));
         }
         if contains_crlf(fqdn) {
             return Err(format!(
-                "targets[{idx}].fqdn に改行文字は含められません"
+                "{} 件目の監視対象の FQDN に改行文字は含められません。",
+                idx + 1
             ));
         }
         if entry.port == 0 {
             return Err(format!(
-                "targets[{idx}].port は 1 以上である必要があります"
+                "{} 件目の監視対象のポート番号は 1 以上である必要があります。",
+                idx + 1
             ));
         }
     }
@@ -1313,13 +1364,13 @@ fn validate_save_settings_request(req: &SaveSettingsRequest) -> Result<(), Strin
     if let Some(ver) = req.schema_version
         && ver == 0
     {
-        return Err("schemaVersion は 1 以上である必要があります".to_string());
+        return Err("データ形式バージョンが不正です。".to_string());
     }
     if req.ct_cache_retention_days == 0
         || req.ct_cache_retention_days > MAX_CT_CACHE_RETENTION_DAYS
     {
         return Err(format!(
-            "ctCacheRetentionDays は 1〜{MAX_CT_CACHE_RETENTION_DAYS} の範囲で指定してください"
+            "CT キャッシュ保持日数は 1〜{MAX_CT_CACHE_RETENTION_DAYS} 日の範囲で指定してください。"
         ));
     }
     if let Some(timeout) = req.timeout_secs
@@ -1356,12 +1407,12 @@ fn validate_save_settings_request(req: &SaveSettingsRequest) -> Result<(), Strin
     if let ProxyPasswordUpdate::Set { password } = &req.proxy_password {
         if password.is_empty() {
             return Err(
-                "プロキシパスワードが空です（削除する場合は clear を指定してください）"
+                "プロキシパスワードが空です。削除する場合は「パスワードを削除」を使用してください。"
                     .to_string(),
             );
         }
         if contains_crlf(password) {
-            return Err("プロキシパスワードに改行文字は含められません".to_string());
+            return Err("プロキシパスワードに改行文字は含められません。".to_string());
         }
     }
     Ok(())
@@ -1371,21 +1422,21 @@ fn validate_save_results_request(req: &SaveResultsRequest) -> Result<(), String>
     if let Some(last_run) = &req.last_run_at
         && last_run.trim().is_empty()
     {
-        return Err("lastRunAt が空文字列です".to_string());
+        return Err("最終確認日時の形式が不正です。".to_string());
     }
     let mut seen = HashSet::with_capacity(req.updates.len());
     for (idx, update) in req.updates.iter().enumerate() {
         let id = update.target_id.trim();
         if id.is_empty() {
-            return Err(format!("updates[{idx}].targetId が空です"));
+            return Err(format!("{} 件目の結果データに識別子がありません。", idx + 1));
         }
         if !seen.insert(id) {
             return Err(format!(
-                "updates に重複した targetId が含まれています: {id}"
+                "結果データに重複した対象 ID が含まれています: {id}"
             ));
         }
         if update.snapshot.checked_at.trim().is_empty() {
-            return Err(format!("updates[{idx}].snapshot.checkedAt が空です"));
+            return Err(format!("{} 件目の結果データに確認日時がありません。", idx + 1));
         }
     }
     Ok(())
@@ -3460,5 +3511,58 @@ mod tests {
         let prog_json: serde_json::Value = serde_json::to_value(&prog).unwrap();
         assert_eq!(prog_json["ctCompleted"], 1);
         assert_eq!(prog_json["ctTotal"], 2);
+    }
+
+    #[test]
+    fn export_csv_command_writes_file_and_serializes_dtos() {
+        let dir = TempTestDir::new("export-csv-cmd");
+        let output_path = dir.path().join("certkura-20261229.csv");
+
+        let req_json = serde_json::json!({
+            "defaultFileName": "certkura-20261229.csv",
+            "rows": [
+                {
+                    "fqdn": "example.com",
+                    "port": 443,
+                    "kind": "通常",
+                    "status": "正常",
+                    "daysRemaining": -3,
+                    "notAfter": "2026-12-26",
+                    "issuer": "CN=R11, O=Let's Encrypt",
+                    "valueSource": "direct",
+                    "ctStatus": null,
+                    "memo": "=1+1",
+                    "checkedAt": "2026-12-29 10:00:00"
+                }
+            ]
+        });
+        let req: ExportCsvRequest = serde_json::from_value(req_json).expect("deserialize req");
+        assert_eq!(
+            req.default_file_name.as_deref(),
+            Some("certkura-20261229.csv")
+        );
+        assert_eq!(req.rows.len(), 1);
+
+        let resp = export_csv_to_path_with(&output_path, &req.rows).expect("export csv");
+        assert!(!resp.cancelled);
+        assert_eq!(resp.row_count, 1);
+        assert!(resp.saved_path.is_some());
+
+        let resp_json: serde_json::Value = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_json["cancelled"], false);
+        assert_eq!(resp_json["rowCount"], 1);
+        assert!(resp_json["savedPath"].is_string());
+
+        let cancelled_json: serde_json::Value =
+            serde_json::to_value(ExportCsvResponse::cancelled()).unwrap();
+        assert_eq!(cancelled_json["cancelled"], true);
+        assert_eq!(cancelled_json["rowCount"], 0);
+        assert!(cancelled_json.get("savedPath").is_none());
+
+        let raw = fs::read(&output_path).expect("read exported csv");
+        assert!(raw.starts_with(crate::csv_export::UTF8_BOM));
+        let text = std::str::from_utf8(&raw[3..]).expect("utf8 csv");
+        assert!(text.contains(",-3,"));
+        assert!(text.contains("'=1+1"));
     }
 }
