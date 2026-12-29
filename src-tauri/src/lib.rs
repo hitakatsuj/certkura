@@ -10,6 +10,7 @@ pub mod csv_export;
 pub mod ct;
 pub mod runner;
 pub mod store;
+pub mod targets;
 pub mod tls_fetch;
 pub mod x509;
 
@@ -17,12 +18,18 @@ pub use commands::BootstrapInfo;
 
 #[cfg(feature = "tauri-app")]
 use commands::{
-    ResultsLoadResponse, SaveSettingsRequest, SettingsLoadResponse, TargetsLoadResponse,
+    BulkImportCommandResponse, BulkImportInput, CheckRunResult, ResultsLoadResponse, RunManager,
+    SaveSettingsRequest, SettingsLoadResponse, StartCheckRunRequest, TargetsLoadResponse,
+    ValidateTargetRequest, ValidateTargetResponse,
 };
 #[cfg(feature = "tauri-app")]
 use credentials::default_credential_store;
 #[cfg(feature = "tauri-app")]
-use store::{AppStore, CheckResultsSnapshot, PublicAppSettings, SaveResultsRequest, TargetsStore};
+use store::{
+    AppStore, CheckResultsSnapshot, PublicAppSettings, SaveResultsRequest, TargetKind, TargetsStore,
+};
+#[cfg(feature = "tauri-app")]
+use tauri::{Emitter as _, Manager as _};
 
 /// 起動時の保存先パス解決・初期データ読み込み・平文プロキシPW移行を行うコマンド。
 #[cfg(feature = "tauri-app")]
@@ -83,10 +90,68 @@ fn save_results(request: SaveResultsRequest) -> Result<CheckResultsSnapshot, Str
     commands::save_results_with(&app_store, request)
 }
 
+/// 単一対象の FQDN・ポート入力を検証・正規化するコマンド。
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+fn validate_target_input(request: ValidateTargetRequest) -> Result<ValidateTargetResponse, String> {
+    let app_store = AppStore::resolve().map_err(|e| e.to_string())?;
+    commands::validate_target_input_with(&app_store, request)
+}
+
+/// テキスト／CSV（または生バイト列）から対象を一括取り込みして保存するコマンド。
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+fn bulk_import_targets(input: BulkImportInput) -> Result<BulkImportCommandResponse, String> {
+    let app_store = AppStore::resolve().map_err(|e| e.to_string())?;
+    commands::bulk_import_targets_with(&app_store, input)
+}
+
+/// 資格情報ストアからプロキシパスワードのみを削除するコマンド。
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+fn delete_proxy_password() -> Result<PublicAppSettings, String> {
+    let app_store = AppStore::resolve().map_err(|e| e.to_string())?;
+    let creds = default_credential_store();
+    commands::delete_proxy_password_with(&app_store, creds.as_ref())
+}
+
+/// 種別単位の CT 初回同意を設定へ保存するコマンド。
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+fn record_ct_consent(kind: TargetKind) -> Result<PublicAppSettings, String> {
+    let app_store = AppStore::resolve().map_err(|e| e.to_string())?;
+    let creds = default_credential_store();
+    commands::record_ct_consent_with(&app_store, creds.as_ref(), kind)
+}
+
+/// 一括チェックを実行し、1 件完了するごとに進捗イベント（`check:progress`）を送信するコマンド。
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+async fn start_check_run(
+    app: tauri::AppHandle,
+    request: StartCheckRunRequest,
+) -> Result<CheckRunResult, String> {
+    let app_store = AppStore::resolve().map_err(|e| e.to_string())?;
+    let run_manager = app.state::<RunManager>().inner().clone();
+    let emit_app = app.clone();
+    commands::execute_check_run_with(&app_store, &run_manager, request, move |payload| {
+        let _ = emit_app.emit(commands::CHECK_PROGRESS_EVENT, &payload);
+    })
+    .await
+}
+
+/// 実行中の一括チェックをキャンセルするコマンド。
+#[cfg(feature = "tauri-app")]
+#[tauri::command]
+fn cancel_check_run(run_manager: tauri::State<'_, RunManager>) -> Result<bool, String> {
+    Ok(run_manager.inner().cancel_active().is_some())
+}
+
 #[cfg(feature = "tauri-app")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(RunManager::new())
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_info,
             load_targets,
@@ -94,7 +159,13 @@ pub fn run() {
             load_settings,
             save_settings,
             load_results,
-            save_results
+            save_results,
+            validate_target_input,
+            bulk_import_targets,
+            delete_proxy_password,
+            record_ct_consent,
+            start_check_run,
+            cancel_check_run
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

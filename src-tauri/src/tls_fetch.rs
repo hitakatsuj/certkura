@@ -616,6 +616,18 @@ impl TlsFetcher {
         &self,
         request: &TlsFetchRequest,
     ) -> Result<TlsFetchResult, TlsFetchError> {
+        let mut connected = false;
+        self.fetch_unverified_with_transport_flag(request, &mut connected)
+            .await
+    }
+
+    /// 検証なし取得の内部版。トランスポート（DNS + TCP、プロキシ時は CONNECT 完了）が確立した時点で
+    /// `transport_connected` を `true` に立てることで、呼び出し元のタイムアウト種別判定を補助する。
+    pub(crate) async fn fetch_unverified_with_transport_flag(
+        &self,
+        request: &TlsFetchRequest,
+        transport_connected: &mut bool,
+    ) -> Result<TlsFetchResult, TlsFetchError> {
         let provider = ring_crypto_provider();
         let verifier = Arc::new(NoCertificateVerification::new(Arc::clone(&provider)));
         let config = ClientConfig::builder_with_provider(provider)
@@ -625,7 +637,8 @@ impl TlsFetcher {
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
 
-        self.execute_handshake(request, Arc::new(config), false).await
+        self.execute_handshake_inner(request, Arc::new(config), false, Some(transport_connected))
+            .await
     }
 
     /// **WebPKI 検証経路（既定ルート証明書）**: Mozilla WebPKI ルート証明書（`webpki-roots`）を用いて
@@ -653,14 +666,16 @@ impl TlsFetcher {
             .with_root_certificates(roots)
             .with_no_client_auth();
 
-        self.execute_handshake(request, Arc::new(config), true).await
+        self.execute_handshake_inner(request, Arc::new(config), true, None)
+            .await
     }
 
-    async fn execute_handshake(
+    async fn execute_handshake_inner(
         &self,
         request: &TlsFetchRequest,
         client_config: Arc<ClientConfig>,
         verify_mode: bool,
+        transport_connected: Option<&mut bool>,
     ) -> Result<TlsFetchResult, TlsFetchError> {
         let sni_str = strip_ip_brackets(request.effective_sni());
         let server_name = ServerName::try_from(sni_str.to_string()).map_err(|_| {
@@ -668,6 +683,9 @@ impl TlsFetcher {
         })?;
 
         let (stream, proxy_source) = establish_transport(request).await?;
+        if let Some(flag) = transport_connected {
+            *flag = true;
+        }
         let peer_addr = stream.peer_addr().ok();
 
         let connector = TlsConnector::from(client_config);

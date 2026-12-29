@@ -7,17 +7,34 @@
 use crate::credentials::{
     migrate_legacy_proxy_password, ProxyCredentialStore, ProxyPasswordMigrationStatus,
 };
-use crate::store::models::CURRENT_SCHEMA_VERSION;
+use crate::runner::{CheckRunner, RunnerConfig};
+use crate::store::models::{
+    CURRENT_SCHEMA_VERSION, DEFAULT_CT_CACHE_RETENTION_DAYS, DEFAULT_TLS_PORT,
+};
 use crate::store::{
-    AppSettings, AppStore, CheckResultsSnapshot, CorruptBackupInfo, ManualProxySettings,
-    PublicAppSettings, PublicManualProxySettings, SaveResultsRequest, TargetsStore,
+    AppSettings, AppStore, CertSnapshot, CheckResultsSnapshot, CorruptBackupInfo, CtConsentByKind,
+    ManualProxySettings, PublicAppSettings, PublicManualProxySettings, SaveResultsRequest,
+    TargetKind, TargetResultUpdate, TargetsStore,
+};
+use crate::targets::{
+    normalize_target_input, normalize_target_key, parse_bulk_targets, parse_bulk_targets_bytes,
+    BulkImportResult,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// CT キャッシュ保持日数の最大許容値。
 const MAX_CT_CACHE_RETENTION_DAYS: u32 = 3650;
+/// 全体タイムアウトの最大許容値（秒）。
+const MAX_TIMEOUT_SECS: u64 = 300;
+/// 同時実行並列数の最大許容値。
+const MAX_CONCURRENCY: usize = 50;
+/// 進捗通知に使用する Tauri イベント名。
+pub const CHECK_PROGRESS_EVENT: &str = "check:progress";
 
 /// フロントエンド起動時に返す初期状態情報（プロキシパスワードは完全に除外）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,6 +128,212 @@ pub struct SaveSettingsRequest {
     /// プロキシ認証パスワードの更新指示（既定: 変更なし）。
     #[serde(default)]
     pub proxy_password: ProxyPasswordUpdate,
+    /// 全体タイムアウト（秒、1〜300。省略時は既存設定を維持）。
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// 同時実行並列数（1〜50。省略時は既存設定を維持）。
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+    /// CT マスタースイッチ（省略時は既存設定を維持）。
+    #[serde(default)]
+    pub ct_master_enabled: Option<bool>,
+    /// 種別単位の CT 初回同意記録（省略時は既存設定を維持）。
+    #[serde(default)]
+    pub ct_consent_by_kind: Option<CtConsentByKind>,
+}
+
+impl Default for SaveSettingsRequest {
+    fn default() -> Self {
+        Self {
+            schema_version: None,
+            manual_proxy: None,
+            ct_cache_retention_days: DEFAULT_CT_CACHE_RETENTION_DAYS,
+            proxy_password: ProxyPasswordUpdate::Keep,
+            timeout_secs: None,
+            max_concurrency: None,
+            ct_master_enabled: None,
+            ct_consent_by_kind: None,
+        }
+    }
+}
+
+/// 対象入力の検証リクエスト（追加・編集モーダル用）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateTargetRequest {
+    /// 入力された FQDN（または IP）。
+    pub fqdn: String,
+    /// 入力されたポート文字列（空の場合は 443）。
+    pub port: String,
+    /// 編集中の対象 ID（重複判定から自身を除外する）。
+    #[serde(default)]
+    pub editing_id: Option<String>,
+}
+
+/// 対象入力の検証レスポンス。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateTargetResponse {
+    /// 入力が有効かどうか。
+    pub ok: bool,
+    /// 正規化済み FQDN（有効時）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_fqdn: Option<String>,
+    /// 正規化済みポート番号（有効時）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalized_port: Option<u16>,
+    /// FQDN 欄のエラー理由。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fqdn_error: Option<String>,
+    /// ポート欄のエラー理由。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_error: Option<String>,
+}
+
+/// 一括取り込みコマンドの入力種別（テキスト貼り付け / ファイル生バイト列）。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum BulkImportInput {
+    /// テキストエリアへの貼り付け文字列。
+    Text { text: String },
+    /// ファイル選択で読み込んだ生バイト列（非 UTF-8 検出用）。
+    Bytes { bytes: Vec<u8> },
+}
+
+/// 一括取り込みコマンドの戻り値。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkImportCommandResponse {
+    /// D2a パーサーの取り込み結果（件数・除去内訳・不正行理由）。
+    pub result: BulkImportResult,
+    /// 反映後の対象ストア一覧。
+    pub targets_store: TargetsStore,
+}
+
+/// 一括チェック実行コマンドのリクエスト。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartCheckRunRequest {
+    /// フロントエンドが発行する実行世代 ID（遅延イベント破棄用）。
+    pub run_id: String,
+    /// 対象を絞る場合のターゲット ID 一覧（未指定時は全対象）。
+    #[serde(default)]
+    pub target_ids: Option<Vec<String>>,
+}
+
+/// Tauri イベント（`check:progress`）でフロントエンドへ通知する 1 件分の進捗ペイロード。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckProgressEventPayload {
+    /// 実行世代 ID。
+    pub run_id: String,
+    /// 完了済み件数。
+    pub completed: usize,
+    /// 実行対象全体の件数。
+    pub total: usize,
+    /// 完了した対象 ID。
+    pub target_id: String,
+    /// キャンセル中断されたか。
+    pub cancelled: bool,
+    /// 取得されたスナップショット。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<CertSnapshot>,
+}
+
+/// 一括チェック実行コマンドの完了結果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckRunResult {
+    /// 実行世代 ID。
+    pub run_id: String,
+    /// キャンセルにより中断されたか。
+    pub cancelled: bool,
+    /// 実行開始日時（RFC 3339）。
+    pub started_at: String,
+    /// 実行終了日時（RFC 3339）。
+    pub finished_at: String,
+    /// 対象全件数。
+    pub total: usize,
+    /// 完了した（保存対象の）結果件数。
+    pub completed_count: usize,
+    /// `save_results` へそのまま渡せる完了済みスナップショット更新一覧。
+    pub updates: Vec<TargetResultUpdate>,
+}
+
+#[derive(Debug)]
+struct ActiveRun {
+    run_id: String,
+    cancel: CancellationToken,
+}
+
+/// 実行中のチェックジョブを管理し、二重実行防止とキャンセル伝播を担う。
+#[derive(Debug, Default, Clone)]
+pub struct RunManager {
+    active: Arc<Mutex<Option<ActiveRun>>>,
+}
+
+impl RunManager {
+    /// 新しい [`RunManager`] を作成する。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 新しい実行を登録し、キャンセルトークンを返す。既に実行中ならエラーを返す。
+    pub fn start_run(&self, run_id: String) -> Result<CancellationToken, String> {
+        let trimmed = run_id.trim();
+        if trimmed.is_empty() {
+            return Err("runId が空です".to_string());
+        }
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| "実行状態ロックの取得に失敗しました".to_string())?;
+        if guard.is_some() {
+            return Err("すでに確認が実行中です".to_string());
+        }
+        let cancel = CancellationToken::new();
+        *guard = Some(ActiveRun {
+            run_id: trimmed.to_string(),
+            cancel: cancel.clone(),
+        });
+        Ok(cancel)
+    }
+
+    /// 実行中のジョブがあればキャンセルを発火させ、その `run_id` を返す。
+    pub fn cancel_active(&self) -> Option<String> {
+        let guard = self.active.lock().ok()?;
+        let active = guard.as_ref()?;
+        active.cancel.cancel();
+        Some(active.run_id.clone())
+    }
+
+    /// 指定 `run_id` の実行登録を解除する。
+    pub fn finish_run(&self, run_id: &str) {
+        if let Ok(mut guard) = self.active.lock()
+            && guard.as_ref().is_some_and(|a| a.run_id == run_id)
+        {
+            *guard = None;
+        }
+    }
+
+    /// 現在実行中かどうかを返す。
+    pub fn is_running(&self) -> bool {
+        self.active
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+}
+
+struct ActiveRunGuard<'a> {
+    manager: &'a RunManager,
+    run_id: String,
+}
+
+impl Drop for ActiveRunGuard<'_> {
+    fn drop(&mut self) {
+        self.manager.finish_run(&self.run_id);
+    }
 }
 
 /// 起動時の初期データ読み込みおよび平文プロキシパスワード自動移行を実行する。
@@ -191,11 +414,12 @@ pub fn save_settings_with(
 ) -> Result<PublicAppSettings, String> {
     validate_save_settings_request(&request)?;
 
+    let existing = app_store.load_settings().map_err(|e| e.to_string())?;
+
     match &request.proxy_password {
         ProxyPasswordUpdate::Keep => {
             // 未移行の平文パスワードが settings.json に残っている場合、上書き保存で消失させないため
             // 先に資格情報ストアへの移行を試みる。移行できない場合は設定保存を中断する。
-            let existing = app_store.load_settings().map_err(|e| e.to_string())?;
             if let Some(legacy_pw) = existing
                 .data
                 .manual_proxy
@@ -229,6 +453,16 @@ pub fn save_settings_with(
             password: None,
         }),
         ct_cache_retention_days: request.ct_cache_retention_days,
+        timeout_secs: request.timeout_secs.unwrap_or(existing.data.timeout_secs),
+        max_concurrency: request
+            .max_concurrency
+            .unwrap_or(existing.data.max_concurrency),
+        ct_master_enabled: request
+            .ct_master_enabled
+            .unwrap_or(existing.data.ct_master_enabled),
+        ct_consent_by_kind: request
+            .ct_consent_by_kind
+            .unwrap_or(existing.data.ct_consent_by_kind),
     };
 
     app_store
@@ -242,6 +476,288 @@ pub fn save_settings_with(
     };
 
     Ok(PublicAppSettings::from_settings(&settings, configured))
+}
+
+/// 資格情報ストア（および旧設定に残存する平文）からプロキシパスワードのみを削除する。
+pub fn delete_proxy_password_with(
+    app_store: &AppStore,
+    creds: &dyn ProxyCredentialStore,
+) -> Result<PublicAppSettings, String> {
+    creds.delete_proxy_password().map_err(|e| e.to_string())?;
+
+    let mut existing = app_store.load_settings().map_err(|e| e.to_string())?.data;
+    let had_legacy = existing
+        .manual_proxy
+        .as_ref()
+        .and_then(|p| p.password.as_ref())
+        .is_some();
+    if had_legacy {
+        if let Some(proxy) = existing.manual_proxy.as_mut() {
+            proxy.password = None;
+        }
+        app_store
+            .save_settings(&existing)
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(PublicAppSettings::from_settings(&existing, false))
+}
+
+/// 種別単位の CT 初回同意を設定ファイルへ記録する。
+pub fn record_ct_consent_with(
+    app_store: &AppStore,
+    creds: &dyn ProxyCredentialStore,
+    kind: TargetKind,
+) -> Result<PublicAppSettings, String> {
+    if kind == TargetKind::Standard {
+        return Err("通常種別では CT 照合は利用できません".to_string());
+    }
+
+    let mut existing = app_store.load_settings().map_err(|e| e.to_string())?.data;
+    if let Some(legacy_pw) = existing
+        .manual_proxy
+        .as_ref()
+        .and_then(|p| p.password.as_deref())
+        .filter(|pw| !pw.is_empty())
+    {
+        creds.set_proxy_password(legacy_pw).map_err(|e| {
+            format!(
+                "未移行のプロキシパスワードを資格情報ストアへ移行できないため設定を保存できません: {e}"
+            )
+        })?;
+        if let Some(proxy) = existing.manual_proxy.as_mut() {
+            proxy.password = None;
+        }
+    }
+
+    match kind {
+        TargetKind::Internal => existing.ct_consent_by_kind.internal = true,
+        TargetKind::Cloudflare => existing.ct_consent_by_kind.cloudflare = true,
+        TargetKind::Standard => unreachable!(),
+    }
+
+    app_store
+        .save_settings(&existing)
+        .map_err(|e| e.to_string())?;
+
+    let configured = creds.has_proxy_password().unwrap_or(false);
+    Ok(PublicAppSettings::from_settings(&existing, configured))
+}
+
+/// 単一対象の FQDN・ポート入力を Rust 側（`targets` モジュール）の正規化・検証規則で検査する。
+pub fn validate_target_input_with(
+    app_store: &AppStore,
+    request: ValidateTargetRequest,
+) -> Result<ValidateTargetResponse, String> {
+    let port_trimmed = request.port.trim();
+    let parsed_port: Result<u16, String> = if port_trimmed.is_empty() {
+        Ok(DEFAULT_TLS_PORT)
+    } else {
+        match port_trimmed.parse::<u16>() {
+            Ok(p) if p > 0 => Ok(p),
+            _ => Err("ポート番号は 1〜65535 の整数で指定してください".to_string()),
+        }
+    };
+
+    let mut port_error = parsed_port.as_ref().err().cloned();
+    let mut fqdn_error: Option<String> = None;
+    let mut normalized_fqdn: Option<String> = None;
+    let mut normalized_port: Option<u16> = None;
+
+    let fqdn_trimmed = request.fqdn.trim();
+    match normalize_target_input(fqdn_trimmed) {
+        Err(err) => {
+            fqdn_error = Some(err.to_string());
+        }
+        Ok(norm) => {
+            let explicit_port_in_fqdn = has_explicit_port(fqdn_trimmed);
+            if let Ok(port_field_val) = parsed_port {
+                let final_port = if explicit_port_in_fqdn {
+                    if port_trimmed.is_empty()
+                        || port_field_val == DEFAULT_TLS_PORT
+                        || port_field_val == norm.port
+                    {
+                        norm.port
+                    } else {
+                        fqdn_error = Some(
+                            "FQDN 欄とポート欄に異なるポート番号が指定されています。ポート欄のみに入力してください"
+                                .to_string(),
+                        );
+                        port_field_val
+                    }
+                } else {
+                    port_field_val
+                };
+
+                if fqdn_error.is_none() && port_error.is_none() {
+                    let store = app_store.load_targets().map_err(|e| e.to_string())?.data;
+                    let editing_id = request.editing_id.as_deref();
+                    let target_key = (norm.fqdn.clone(), final_port);
+                    let duplicated = store.targets.iter().any(|entry| {
+                        editing_id != Some(entry.id.as_str())
+                            && normalize_target_key(&entry.fqdn, entry.port) == target_key
+                    });
+                    if duplicated {
+                        fqdn_error = Some(format!(
+                            "{}:{} はすでに登録されています",
+                            norm.fqdn, final_port
+                        ));
+                    } else {
+                        normalized_fqdn = Some(norm.fqdn);
+                        normalized_port = Some(final_port);
+                    }
+                }
+            }
+        }
+    }
+
+    if fqdn_error.is_some() || port_error.is_some() {
+        if port_error.is_none() && fqdn_error.is_some() {
+            // ポート自体は問題なし
+        }
+        return Ok(ValidateTargetResponse {
+            ok: false,
+            normalized_fqdn: None,
+            normalized_port: None,
+            fqdn_error,
+            port_error: port_error.take(),
+        });
+    }
+
+    Ok(ValidateTargetResponse {
+        ok: true,
+        normalized_fqdn,
+        normalized_port,
+        fqdn_error: None,
+        port_error: None,
+    })
+}
+
+/// D2a の一括取り込みパーサーを実行し、有効な対象を `targets.json` へ追記保存する。
+pub fn bulk_import_targets_with(
+    app_store: &AppStore,
+    input: BulkImportInput,
+) -> Result<BulkImportCommandResponse, String> {
+    let mut store = app_store.load_targets().map_err(|e| e.to_string())?.data;
+    let result = match input {
+        BulkImportInput::Text { text } => parse_bulk_targets(&text, &store.targets),
+        BulkImportInput::Bytes { bytes } => {
+            parse_bulk_targets_bytes(&bytes, &store.targets).map_err(|e| e.to_string())?
+        }
+    };
+
+    if !result.imported.is_empty() {
+        store.targets.extend(result.imported.iter().cloned());
+        app_store.save_targets(&store).map_err(|e| e.to_string())?;
+    }
+
+    Ok(BulkImportCommandResponse {
+        result,
+        targets_store: store,
+    })
+}
+
+/// 保存済み設定と対象一覧を使って一括チェックを実行し、進捗コールバックへ通知する。
+pub async fn execute_check_run_with<F>(
+    app_store: &AppStore,
+    run_manager: &RunManager,
+    request: StartCheckRunRequest,
+    on_progress: F,
+) -> Result<CheckRunResult, String>
+where
+    F: FnMut(CheckProgressEventPayload) + Send,
+{
+    let settings = app_store.load_settings().map_err(|e| e.to_string())?.data;
+    let config = RunnerConfig {
+        max_concurrency: settings.max_concurrency.clamp(1, MAX_CONCURRENCY),
+        timeout: Duration::from_secs(settings.timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),
+        settings,
+        ..RunnerConfig::default()
+    };
+    execute_check_run_with_config(app_store, run_manager, config, request, on_progress).await
+}
+
+/// ランナー設定を明示指定して一括チェックを実行する（テスト差し替え対応）。
+pub async fn execute_check_run_with_config<F>(
+    app_store: &AppStore,
+    run_manager: &RunManager,
+    config: RunnerConfig,
+    request: StartCheckRunRequest,
+    mut on_progress: F,
+) -> Result<CheckRunResult, String>
+where
+    F: FnMut(CheckProgressEventPayload) + Send,
+{
+    let run_id = request.run_id.trim().to_string();
+    let cancel = run_manager.start_run(run_id.clone())?;
+    let _guard = ActiveRunGuard {
+        manager: run_manager,
+        run_id: run_id.clone(),
+    };
+
+    let targets_store = app_store.load_targets().map_err(|e| e.to_string())?.data;
+    let selected_targets = match request.target_ids {
+        Some(ids) if !ids.is_empty() => {
+            let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            targets_store
+                .targets
+                .into_iter()
+                .filter(|t| id_set.contains(t.id.as_str()))
+                .collect::<Vec<_>>()
+        }
+        _ => targets_store.targets,
+    };
+
+    if selected_targets.is_empty() {
+        return Err("確認対象が登録されていません".to_string());
+    }
+
+    let total = selected_targets.len();
+    let runner = CheckRunner::new(config);
+    let progress_run_id = run_id.clone();
+    let progress_cancel = cancel.clone();
+
+    let report = runner
+        .run_batch_with_progress(&selected_targets, cancel, |event| {
+            // キャンセル発火後・キャンセル済みアイテムの遅延進捗通知は抑止する
+            if progress_cancel.is_cancelled() || event.outcome.cancelled {
+                return;
+            }
+            on_progress(CheckProgressEventPayload {
+                run_id: progress_run_id.clone(),
+                completed: event.completed,
+                total: event.total,
+                target_id: event.outcome.target_id,
+                cancelled: event.outcome.cancelled,
+                snapshot: event.outcome.snapshot,
+            });
+        })
+        .await;
+
+    let updates: Vec<TargetResultUpdate> = report
+        .outcomes
+        .into_iter()
+        .filter_map(|outcome| {
+            if outcome.cancelled {
+                return None;
+            }
+            let snapshot: CertSnapshot = outcome.snapshot?;
+            Some(TargetResultUpdate {
+                target_id: outcome.target_id,
+                snapshot,
+            })
+        })
+        .collect();
+
+    Ok(CheckRunResult {
+        run_id,
+        cancelled: report.cancelled,
+        started_at: report.started_at,
+        finished_at: report.finished_at,
+        total,
+        completed_count: updates.len(),
+        updates,
+    })
 }
 
 /// 最終チェック結果を読み込む。
@@ -312,6 +828,20 @@ fn validate_save_settings_request(req: &SaveSettingsRequest) -> Result<(), Strin
             "ctCacheRetentionDays は 1〜{MAX_CT_CACHE_RETENTION_DAYS} の範囲で指定してください"
         ));
     }
+    if let Some(timeout) = req.timeout_secs
+        && (timeout == 0 || timeout > MAX_TIMEOUT_SECS)
+    {
+        return Err(format!(
+            "全体タイムアウトは 1〜{MAX_TIMEOUT_SECS} 秒の範囲で指定してください"
+        ));
+    }
+    if let Some(concurrency) = req.max_concurrency
+        && (concurrency == 0 || concurrency > MAX_CONCURRENCY)
+    {
+        return Err(format!(
+            "並列数は 1〜{MAX_CONCURRENCY} の範囲で指定してください"
+        ));
+    }
     if let Some(proxy) = &req.manual_proxy {
         let host = proxy.host.trim();
         if host.is_empty() {
@@ -371,11 +901,26 @@ fn contains_crlf(s: &str) -> bool {
     s.contains('\r') || s.contains('\n')
 }
 
+fn has_explicit_port(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[end + 1..].starts_with(':');
+        }
+        return false;
+    }
+    if trimmed.matches(':').count() >= 2 {
+        return false;
+    }
+    trimmed.contains(':')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::credentials::{InMemoryCredentialStore, MigrationState};
-    use crate::store::{AppPaths, CertSnapshot, CheckStatus, TargetEntry, TargetResultUpdate};
+    use crate::store::{
+        AppPaths, CertSnapshot, CheckStatus, TargetEntry, TargetKind, TargetResultUpdate,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -501,6 +1046,29 @@ mod tests {
         let loaded = load_targets_with(&app_store).expect("load targets");
         assert_eq!(loaded.targets_store, valid);
         assert!(loaded.recovered_from_corrupt.is_none());
+
+        // 種別変更時の CT フラグ無効化（通常種別は保存時に OFF、通常以外は保持）
+        let mut kind_change = TargetsStore::default();
+        let mut to_standard = TargetEntry::new("t-std", "std.example.com");
+        to_standard.kind = TargetKind::Standard;
+        to_standard.ct_opt_in = true;
+        kind_change.targets.push(to_standard);
+
+        let mut keep_cf = TargetEntry::new("t-cf", "cf.example.com");
+        keep_cf.kind = TargetKind::Cloudflare;
+        keep_cf.ct_opt_in = true;
+        kind_change.targets.push(keep_cf);
+
+        let mut keep_int = TargetEntry::new("t-int", "int.corp.local");
+        keep_int.kind = TargetKind::Internal;
+        keep_int.ct_opt_in = true;
+        kind_change.targets.push(keep_int);
+
+        save_targets_with(&app_store, kind_change).expect("save targets with kind normalization");
+        let reloaded = load_targets_with(&app_store).expect("reload normalized targets");
+        assert!(!reloaded.targets_store.targets[0].ct_opt_in);
+        assert!(reloaded.targets_store.targets[1].ct_opt_in);
+        assert!(reloaded.targets_store.targets[2].ct_opt_in);
     }
 
     #[test]
@@ -515,10 +1083,8 @@ mod tests {
                 &app_store,
                 &cred_store,
                 SaveSettingsRequest {
-                    schema_version: None,
-                    manual_proxy: None,
                     ct_cache_retention_days: 0,
-                    proxy_password: ProxyPasswordUpdate::Keep,
+                    ..Default::default()
                 }
             )
             .is_err()
@@ -528,14 +1094,13 @@ mod tests {
                 &app_store,
                 &cred_store,
                 SaveSettingsRequest {
-                    schema_version: None,
                     manual_proxy: Some(PublicManualProxySettings {
                         host: "proxy.local".into(),
                         port: 0,
                         username: None,
                     }),
                     ct_cache_retention_days: 7,
-                    proxy_password: ProxyPasswordUpdate::Keep,
+                    ..Default::default()
                 }
             )
             .is_err()
@@ -545,12 +1110,11 @@ mod tests {
                 &app_store,
                 &cred_store,
                 SaveSettingsRequest {
-                    schema_version: None,
-                    manual_proxy: None,
                     ct_cache_retention_days: 7,
                     proxy_password: ProxyPasswordUpdate::Set {
                         password: String::new(),
                     },
+                    ..Default::default()
                 }
             )
             .is_err()
@@ -571,7 +1135,6 @@ mod tests {
             &app_store,
             &cred_store,
             SaveSettingsRequest {
-                schema_version: None,
                 manual_proxy: Some(PublicManualProxySettings {
                     host: "proxy.corp.local".into(),
                     port: 8080,
@@ -581,6 +1144,7 @@ mod tests {
                 proxy_password: ProxyPasswordUpdate::Set {
                     password: "new-proxy-pw".into(),
                 },
+                ..Default::default()
             },
         )
         .expect("save settings with password");
@@ -600,7 +1164,6 @@ mod tests {
             &app_store,
             &cred_store,
             SaveSettingsRequest {
-                schema_version: None,
                 manual_proxy: Some(PublicManualProxySettings {
                     host: "proxy.corp.local".into(),
                     port: 8080,
@@ -608,6 +1171,7 @@ mod tests {
                 }),
                 ct_cache_retention_days: 30,
                 proxy_password: ProxyPasswordUpdate::Keep,
+                ..Default::default()
             },
         )
         .expect("save settings keeping password");
@@ -622,7 +1186,6 @@ mod tests {
             &app_store,
             &cred_store,
             SaveSettingsRequest {
-                schema_version: None,
                 manual_proxy: Some(PublicManualProxySettings {
                     host: "proxy.corp.local".into(),
                     port: 8080,
@@ -630,6 +1193,7 @@ mod tests {
                 }),
                 ct_cache_retention_days: 30,
                 proxy_password: ProxyPasswordUpdate::Clear,
+                ..Default::default()
             },
         )
         .expect("clear proxy password");
@@ -662,7 +1226,6 @@ mod tests {
             &app_store,
             &failing_creds,
             SaveSettingsRequest {
-                schema_version: None,
                 manual_proxy: Some(PublicManualProxySettings {
                     host: "proxy.corp.local".into(),
                     port: 8080,
@@ -670,6 +1233,7 @@ mod tests {
                 }),
                 ct_cache_retention_days: 14,
                 proxy_password: ProxyPasswordUpdate::Keep,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -779,5 +1343,273 @@ mod tests {
         let loaded = load_results_with(&app_store).expect("load results");
         assert_eq!(loaded.results, saved);
         assert!(loaded.recovered_from_corrupt.is_none());
+    }
+
+    #[test]
+    fn validate_target_input_normalizes_and_detects_duplicates_and_errors() {
+        let dir = TempTestDir::new("validate-target");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+
+        let mut existing = TargetsStore::default();
+        existing
+            .targets
+            .push(TargetEntry::new("t-1", "existing.example.com"));
+        save_targets_with(&app_store, existing).unwrap();
+
+        // 正常正規化（大文字・末尾ドット・IDN）
+        let ok = validate_target_input_with(
+            &app_store,
+            ValidateTargetRequest {
+                fqdn: "  API.Example.COM.  ".into(),
+                port: "8443".into(),
+                editing_id: None,
+            },
+        )
+        .unwrap();
+        assert!(ok.ok);
+        assert_eq!(ok.normalized_fqdn.as_deref(), Some("api.example.com"));
+        assert_eq!(ok.normalized_port, Some(8443));
+
+        // 既存との重複拒否（新規追加）
+        let dup = validate_target_input_with(
+            &app_store,
+            ValidateTargetRequest {
+                fqdn: "EXISTING.EXAMPLE.COM.".into(),
+                port: "443".into(),
+                editing_id: None,
+            },
+        )
+        .unwrap();
+        assert!(!dup.ok);
+        assert!(dup.fqdn_error.as_deref().unwrap().contains("すでに登録"));
+
+        // 編集時は自身の ID を重複とみなさない
+        let self_edit = validate_target_input_with(
+            &app_store,
+            ValidateTargetRequest {
+                fqdn: "existing.example.com".into(),
+                port: "443".into(),
+                editing_id: Some("t-1".into()),
+            },
+        )
+        .unwrap();
+        assert!(self_edit.ok);
+
+        // URL 形式や不正ポートは項目別エラーになる
+        let bad = validate_target_input_with(
+            &app_store,
+            ValidateTargetRequest {
+                fqdn: "https://bad.example.com".into(),
+                port: "0".into(),
+                editing_id: None,
+            },
+        )
+        .unwrap();
+        assert!(!bad.ok);
+        assert!(bad.fqdn_error.as_deref().unwrap().contains("URL 形式"));
+        assert!(bad.port_error.as_deref().unwrap().contains("1〜65535"));
+    }
+
+    #[test]
+    fn bulk_import_command_imports_text_and_rejects_invalid_utf8_bytes() {
+        let dir = TempTestDir::new("bulk-import-cmd");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+
+        // テキスト一括取り込み（種別=通常・CT=OFF で永続化される）
+        let resp = bulk_import_targets_with(
+            &app_store,
+            BulkImportInput::Text {
+                text: "# comment\nalpha.example.com\nhttps://bad.example.com\n".into(),
+            },
+        )
+        .expect("bulk import text");
+        assert_eq!(resp.result.imported.len(), 1);
+        assert_eq!(resp.result.skipped_comment_lines, 1);
+        assert_eq!(resp.result.invalid_lines.len(), 1);
+        assert_eq!(resp.targets_store.targets.len(), 1);
+        assert_eq!(resp.targets_store.targets[0].kind, TargetKind::Standard);
+        assert!(!resp.targets_store.targets[0].ct_opt_in);
+
+        // 非 UTF-8 バイト列はエラーで理由を返す
+        let err = bulk_import_targets_with(
+            &app_store,
+            BulkImportInput::Bytes {
+                bytes: vec![0x82, 0xA0, 0xFF, b'\n'],
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("UTF-8"));
+    }
+
+    #[test]
+    fn settings_extended_fields_delete_password_and_ct_consent_work_independently() {
+        let dir = TempTestDir::new("settings-ext-cmd");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+        let cred_store = InMemoryCredentialStore::new();
+
+        // 全体タイムアウト・並列数・CT マスタースイッチ・プロキシパスワードを保存
+        let saved = save_settings_with(
+            &app_store,
+            &cred_store,
+            SaveSettingsRequest {
+                manual_proxy: Some(PublicManualProxySettings {
+                    host: "proxy.corp.local".into(),
+                    port: 8080,
+                    username: Some("alice".into()),
+                }),
+                ct_cache_retention_days: 14,
+                proxy_password: ProxyPasswordUpdate::Set {
+                    password: "secret-pw".into(),
+                },
+                timeout_secs: Some(15),
+                max_concurrency: Some(6),
+                ct_master_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .expect("save extended settings");
+        assert_eq!(saved.timeout_secs, 15);
+        assert_eq!(saved.max_concurrency, 6);
+        assert!(saved.ct_master_enabled);
+        assert!(!saved.ct_consent_by_kind.internal);
+        assert!(saved.proxy_password_configured);
+
+        // プロキシを「使わない」にして保存しても資格情報は自動削除されない
+        let proxy_off = save_settings_with(
+            &app_store,
+            &cred_store,
+            SaveSettingsRequest {
+                manual_proxy: None,
+                ct_cache_retention_days: 14,
+                proxy_password: ProxyPasswordUpdate::Keep,
+                ..Default::default()
+            },
+        )
+        .expect("disable proxy keeping credentials");
+        assert!(proxy_off.manual_proxy.is_none());
+        assert!(proxy_off.proxy_password_configured);
+        assert_eq!(
+            cred_store.get_proxy_password().unwrap().as_deref(),
+            Some("secret-pw")
+        );
+        // 省略した拡張設定は維持されていること
+        assert_eq!(proxy_off.timeout_secs, 15);
+        assert_eq!(proxy_off.max_concurrency, 6);
+        assert!(proxy_off.ct_master_enabled);
+
+        // 専用コマンドでパスワードを削除
+        let deleted =
+            delete_proxy_password_with(&app_store, &cred_store).expect("delete proxy password");
+        assert!(!deleted.proxy_password_configured);
+        assert_eq!(cred_store.get_proxy_password().unwrap(), None);
+
+        // 内部種別の CT 初回同意を記録
+        let consented =
+            record_ct_consent_with(&app_store, &cred_store, TargetKind::Internal)
+                .expect("record internal ct consent");
+        assert!(consented.ct_consent_by_kind.internal);
+        assert!(!consented.ct_consent_by_kind.cloudflare);
+
+        // 通常種別の同意はエラー
+        assert!(record_ct_consent_with(&app_store, &cred_store, TargetKind::Standard).is_err());
+
+        // 範囲外バリデーション
+        assert!(
+            save_settings_with(
+                &app_store,
+                &cred_store,
+                SaveSettingsRequest {
+                    timeout_secs: Some(0),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            save_settings_with(
+                &app_store,
+                &cred_store,
+                SaveSettingsRequest {
+                    max_concurrency: Some(51),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_manager_prevents_double_run_and_execute_check_run_emits_progress_and_cancels() {
+        let dir = TempTestDir::new("run-manager-cmd");
+        let app_store = AppStore::with_paths(AppPaths::with_base_dir(dir.path().to_path_buf()));
+
+        // 二重実行ロック確認
+        let manager = RunManager::new();
+        let _token = manager.start_run("run-1".into()).expect("first run starts");
+        assert!(manager.is_running());
+        assert!(manager.start_run("run-2".into()).is_err());
+        assert_eq!(manager.cancel_active().as_deref(), Some("run-1"));
+        manager.finish_run("run-1");
+        assert!(!manager.is_running());
+
+        // 対象 0 件時はエラーを返しロックが解放される
+        let empty_err = execute_check_run_with(
+            &app_store,
+            &manager,
+            StartCheckRunRequest {
+                run_id: "run-empty".into(),
+                target_ids: None,
+            },
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(empty_err.contains("確認対象"));
+        assert!(!manager.is_running());
+
+        // 到達不可なローカルポートに対して 1 件実行し進捗イベントと結果が返ること
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut store = TargetsStore::default();
+        let mut entry = TargetEntry::new("t-local", "127.0.0.1");
+        entry.port = closed_port;
+        entry.kind = TargetKind::Internal;
+        store.targets.push(entry);
+        save_targets_with(&app_store, store).unwrap();
+
+        let mut progress_events = Vec::new();
+        let result = execute_check_run_with_config(
+            &app_store,
+            &manager,
+            RunnerConfig {
+                timeout: Duration::from_millis(500),
+                proxy_env: crate::tls_fetch::ProxyEnv::default(),
+                ..Default::default()
+            },
+            StartCheckRunRequest {
+                run_id: "run-3".into(),
+                target_ids: None,
+            },
+            |ev| progress_events.push(ev),
+        )
+        .await
+        .expect("check run completes");
+
+        assert!(!manager.is_running());
+        assert_eq!(result.run_id, "run-3");
+        assert!(!result.cancelled);
+        assert_eq!(result.total, 1);
+        assert_eq!(result.completed_count, 1);
+        assert_eq!(result.updates.len(), 1);
+        assert_eq!(
+            result.updates[0].snapshot.status,
+            CheckStatus::DirectUnreachable
+        );
+        assert_eq!(progress_events.len(), 1);
+        assert_eq!(progress_events[0].run_id, "run-3");
+        assert_eq!(progress_events[0].completed, 1);
+        assert_eq!(progress_events[0].total, 1);
     }
 }
