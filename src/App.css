@@ -1,3 +1,15 @@
+@font-face {
+  font-family: "AdjustedYuGothic";
+  src: local("Yu Gothic Medium"), local("YuGothic-Medium");
+  font-weight: 400;
+}
+
+@font-face {
+  font-family: "AdjustedYuGothic";
+  src: local("Yu Gothic Bold"), local("YuGothic-Bold");
+  font-weight: 700;
+}
+
 :root {
   /* D1 確定ブランド・カラーシステム */
   --paper: #f7f7f4;
@@ -24,7 +36,7 @@
   --row-selected: #eceef4;
   --radius: 4px;
 
-  font-family: "Yu Gothic", "Meiryo", sans-serif;
+  font-family: "AdjustedYuGothic", "Yu Gothic", "Meiryo", sans-serif;
   font-size: 13px;
   line-height: 1.5;
   color: var(--ink);
@@ -103,7 +115,7 @@ textarea:focus-visible {
 }
 
 .brand-subtitle {
-  font-size: 11.5px;
+  font-size: 13px;
   color: #cfd3e3;
   padding-left: 6px;
   border-left: 1px solid #485074;
@@ -116,7 +128,7 @@ textarea:focus-visible {
 }
 
 .header-progress {
-  font-size: 12px;
+  font-size: 13px;
   color: #e6e9f5;
   padding: 3px 8px;
   border: 1px solid #555d85;
@@ -160,7 +172,7 @@ textarea:focus-visible {
   border-radius: var(--radius);
   padding: 6px 12px;
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   line-height: 1.2;
   cursor: pointer;
@@ -235,7 +247,7 @@ textarea:focus-visible {
   background-color: var(--surface);
   color: var(--ink);
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .search-input {
@@ -252,7 +264,7 @@ textarea:focus-visible {
   border-radius: var(--radius);
   background-color: var(--surface);
   color: var(--ink);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -278,7 +290,7 @@ textarea:focus-visible {
 /* 通知バナー */
 .alert-banner {
   padding: 7px 16px;
-  font-size: 12px;
+  font-size: 13px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -404,7 +416,7 @@ textarea:focus-visible {
 }
 
 .notice-text {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ink-muted);
 }
 
@@ -443,7 +455,7 @@ textarea:focus-visible {
   z-index: 1;
   text-align: left;
   padding: 8px 10px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--ink-muted);
   background-color: var(--paper);
@@ -516,7 +528,7 @@ textarea:focus-visible {
   align-items: center;
   gap: 8px;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--ink);
   cursor: pointer;
@@ -682,7 +694,7 @@ textarea:focus-visible {
 
 .ct-source-tag {
   display: inline-block;
-  font-family: "Yu Gothic", "Meiryo", sans-serif;
+  font-family: "AdjustedYuGothic", "Yu Gothic", "Meiryo", sans-serif;
   font-size: 10.5px;
   font-weight: 600;
   padding: 0 5px;
@@ -852,7 +864,7 @@ textarea:focus-visible {
 
 .detail-section h3 {
   margin: 0 0 8px 0;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--ink-muted);
 }
@@ -892,7 +904,7 @@ textarea:focus-visible {
   margin-bottom: 8px;
   padding: 7px 9px;
   border-radius: var(--radius);
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
   line-height: 1.45;
 }
@@ -922,7 +934,7 @@ textarea:focus-visible {
   background-color: var(--status-danger-bg);
   border: 1px solid var(--status-danger);
   color: var(--status-danger);
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
   word-break: break-word;
 }
@@ -934,7 +946,7 @@ textarea:focus-visible {
   background-color: var(--paper);
   border: 1px solid var(--border);
   color: var(--status-neutral);
-  font-size: 11.5px;
+  font-size: 13px;
 }
 
 .ct-early-expiry-banner {
@@ -947,7 +959,7 @@ textarea:focus-visible {
   background-color: var(--status-warn-bg);
   border: 1px solid var(--status-warn);
   color: var(--status-warn-ink);
-  font-size: 11.5px;
+  font-size: 13px;
   line-height: 1.45;
 }
 
@@ -973,7 +985,7 @@ textarea:focus-visible {
   background-color: var(--paper);
   border-left: 3px solid var(--status-neutral);
   color: var(--ink-muted);
-  font-size: 11.5px;
+  font-size: 13px;
   line-height: 1.45;
 }
 
@@ -992,7 +1004,7 @@ textarea:focus-visible {
   padding: 5px 8px;
   background-color: var(--paper);
   border-bottom: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--ink);
 }
@@ -1019,7 +1031,7 @@ textarea:focus-visible {
 .ct-mini-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .ct-mini-table thead th {
@@ -1060,7 +1072,7 @@ textarea:focus-visible {
 .ct-col-serial {
   min-width: 90px;
   word-break: break-all;
-  font-size: 10.5px;
+  font-size: 13px;
   color: var(--ink-muted);
 }
 
@@ -1073,7 +1085,7 @@ textarea:focus-visible {
 
 .ct-inline-tag {
   display: inline-block;
-  font-family: "Yu Gothic", "Meiryo", sans-serif;
+  font-family: "AdjustedYuGothic", "Yu Gothic", "Meiryo", sans-serif;
   font-size: 10px;
   font-weight: 700;
   padding: 0 4px;
@@ -1109,7 +1121,7 @@ textarea:focus-visible {
 }
 
 .ct-stale-fallback-title {
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--status-neutral);
 }
@@ -1123,12 +1135,12 @@ textarea:focus-visible {
 
 .kv-list dt {
   color: var(--ink-muted);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .kv-list dd {
   margin: 0;
-  font-size: 12px;
+  font-size: 13px;
   word-break: break-all;
 }
 
@@ -1142,7 +1154,7 @@ textarea:focus-visible {
 .diff-changed-badge {
   display: inline-flex;
   align-items: center;
-  font-family: "Yu Gothic", "Meiryo", sans-serif;
+  font-family: "AdjustedYuGothic", "Yu Gothic", "Meiryo", sans-serif;
   font-size: 10.5px;
   font-weight: 700;
   padding: 1px 5px;
@@ -1157,7 +1169,7 @@ textarea:focus-visible {
 .muted-note {
   margin: 0;
   color: var(--ink-muted);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .neutral-note {
@@ -1178,7 +1190,7 @@ textarea:focus-visible {
   padding: 5px 16px;
   background-color: var(--surface);
   border-top: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-muted);
   flex-shrink: 0;
   flex-wrap: wrap;
@@ -1327,7 +1339,7 @@ textarea:focus-visible {
 
 .field-label {
   display: inline-block;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--ink);
   margin-bottom: 4px;
@@ -1350,7 +1362,7 @@ textarea:focus-visible {
   background-color: var(--surface);
   color: var(--ink);
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .field-textarea {
@@ -1365,20 +1377,20 @@ textarea:focus-visible {
 
 .field-error {
   margin: 4px 0 0 0;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--status-danger);
 }
 
 .field-help {
   margin: 4px 0 0 0;
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ink-muted);
 }
 
 .field-success {
   margin: 6px 0 0 0;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--status-ok);
 }
@@ -1394,7 +1406,7 @@ textarea:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 12.5px;
+  font-size: 13px;
   cursor: pointer;
 }
 
@@ -1412,7 +1424,7 @@ textarea:focus-visible {
 
 .toggle-label-text {
   font-weight: 600;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .form-error-banner {
@@ -1422,7 +1434,7 @@ textarea:focus-visible {
   border-radius: var(--radius);
   background-color: var(--status-danger-bg);
   color: var(--status-danger);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
 }
 
@@ -1432,7 +1444,7 @@ textarea:focus-visible {
   background-color: var(--paper);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ink);
 }
 
@@ -1443,7 +1455,7 @@ textarea:focus-visible {
   border: 1px solid var(--status-warn);
   border-radius: var(--radius);
   color: var(--status-warn-ink);
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
 }
 
@@ -1474,7 +1486,7 @@ textarea:focus-visible {
   padding: 7px 12px;
   margin-bottom: -1px;
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 700;
   cursor: pointer;
 }
@@ -1498,7 +1510,7 @@ textarea:focus-visible {
 
 .file-picker-meta {
   margin-top: 6px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ink-muted);
 }
 
@@ -1533,7 +1545,7 @@ textarea:focus-visible {
 }
 
 .result-stat-label {
-  font-size: 11px;
+  font-size: 13px;
   color: var(--ink-muted);
   font-weight: 600;
 }
@@ -1545,7 +1557,7 @@ textarea:focus-visible {
 }
 
 .result-stat-sub {
-  font-size: 10.5px;
+  font-size: 13px;
   color: var(--ink-muted);
 }
 
@@ -1555,7 +1567,7 @@ textarea:focus-visible {
 
 .result-detail-block h4 {
   margin: 0 0 6px 0;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--ink-muted);
 }
@@ -1576,7 +1588,7 @@ textarea:focus-visible {
   gap: 8px;
   padding: 5px 8px;
   border-bottom: 1px solid var(--border);
-  font-size: 11.5px;
+  font-size: 13px;
   align-items: baseline;
 }
 
@@ -1619,7 +1631,7 @@ textarea:focus-visible {
 
 .settings-group-title {
   margin: 0 0 10px 0;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--navy);
   padding-bottom: 6px;
@@ -1637,7 +1649,7 @@ textarea:focus-visible {
 }
 
 .credential-status {
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .readonly-path-box {
@@ -1646,7 +1658,7 @@ textarea:focus-visible {
   border-radius: var(--radius);
   background-color: var(--paper);
   color: var(--ink);
-  font-size: 12px;
+  font-size: 13px;
   word-break: break-all;
   user-select: all;
 }
